@@ -19,6 +19,8 @@
  *   PRESETS  32 slots (whole kit + 16 patterns), one text file next to the plugin folder, also
  *            the plugin's VST programs; the first four are factory content until saved over.
  *   PHONE    hub page on the first free port 8000..8009, grid at /app (PHONE VIEW, default ON).
+ *   PADS     with mpc-addin-surface 0.5+ in MPC's process: 8 tracks x 8 steps on the Force's 64 pads
+ *            in matrix mode (matrix_pads.h); the first instance paints, the others wait.
  * Each instance has its own engine, ALSA client and web port. Diagnostics: /tmp/matrix_vst.log.
  * ========================================================================== */
 #include <algorithm>
@@ -34,6 +36,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <dlfcn.h>
+#include <unistd.h>
 
 #ifndef NO_ALSA
 #include <alsa/asoundlib.h>
@@ -42,6 +46,7 @@
 #include "params.h"
 #include "popup.h"    /* mpc-vst-plugins wrapper/popup.h, copied into build/ by build.sh */
 #include "matrix_core.h"
+#include "matrix_pads.h"   /* the Force's own pads through mpc-addin-surface (forcepads.h) */
 #include "matrix_web.h"
 #include "matrix_page.h"   /* page/index.html, embedded by gen_page.py */
 
@@ -87,7 +92,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5 };
 
-#define BUILD_ID "matrix-0.1.0"
+#define BUILD_ID "matrix-0.2.0"
 static FILE *g_log;
 static std::mutex g_log_lock;
 #define LOG(...) do { std::lock_guard<std::mutex> lg_(g_log_lock); if (g_log) { std::fprintf(g_log, __VA_ARGS__); std::fflush(g_log); } } while (0)
@@ -170,6 +175,12 @@ struct Plugin {
     std::atomic<uint32_t> hits{0};
     int aud_left[NTRK];
     uint8_t aud_note[NTRK], aud_ch[NTRK];
+    /* the Force's pads (mpc-addin-surface) */
+    forcepads *fp = nullptr;
+    uint32_t fp_token = 0;
+    std::atomic<bool> pad_run{false};
+    std::thread pad_thr;
+    PadView pv;                          /* pad thread only */
     /* diagnostics */
     long blocks = 0, no_ti = 0, ctl_in = 0, ctl_used = 0;
     double t_last_log = 0, last_ppq = 0, last_tempo = 0;
@@ -358,6 +369,65 @@ static std::string presets_json() {
         j += "{\"n\":" + forcehub::js(slot_title_locked(i)) + (g_slot_chunk[i].empty() && i >= NFACTORY ? ",\"u\":0}" : ",\"u\":1}");
     }
     return j + "]";
+}
+
+/* ---- the Force's pads (forcepads.h) ------------------------------------------------
+ * Every 15 ms: claim the pads if nobody (alive) paints them, take the addin's events (pad = step,
+ * launch buttons = bank / follow / page / pattern / mute), draw the picture, bump the frame. */
+static void pads_loop(Plugin *w) {
+    forcepads *fp = w->fp;
+    uint32_t frame = 0;
+    bool owner = false;
+    uint8_t rgb[64][3], launch[8];
+    while (w->pad_run.load()) {
+        usleep(15000);
+        const uint64_t now = (uint64_t)now_ms();
+        uint32_t cur = FP_LOAD(fp->owner);
+        if (cur != w->fp_token) {
+            if (owner) { owner = false; LOG("[matrix_vst] pads: another plugin paints the pads now\n"); }
+            if (cur && now - FP_LOAD(fp->beat_ms) < FORCEPADS_STALE_MS) continue;
+            if (!__atomic_compare_exchange_n(&fp->owner, &cur, w->fp_token, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+            FP_STORE(fp->ev_r, FP_LOAD(fp->ev_w));   /* events meant for someone else */
+            owner = true;
+            LOG("[matrix_vst] pads: Matrix paints the Force's pads (token %u)\n", w->fp_token);
+        }
+        bool edited = false;
+        {
+            std::lock_guard<std::mutex> lk(w->mx);
+            uint32_t r = FP_LOAD(fp->ev_r);
+            const uint32_t wr = FP_LOAD(fp->ev_w);
+            for (; r != wr; r++) {
+                const uint32_t rev = w->e.rev;
+                w->pv.apply(w->e, fp->ev[r % FORCEPADS_EVQ]);
+                edited |= w->e.rev != rev;
+            }
+            FP_STORE(fp->ev_r, r);
+            w->pv.render(w->e, rgb, launch);
+        }
+        if (edited) w->redisplay.store(true);
+        std::memcpy(fp->rgb, rgb, sizeof rgb);
+        std::memcpy(fp->launch, launch, sizeof launch);
+        FP_STORE(fp->frame, ++frame);
+        FP_STORE(fp->beat_ms, now);
+    }
+    uint32_t mine = w->fp_token;
+    __atomic_compare_exchange_n(&fp->owner, &mine, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+static void pads_open(Plugin *w) {
+    forcepads_api_fn fn = (forcepads_api_fn)dlsym(RTLD_DEFAULT, FORCEPADS_SYMBOL);
+    forcepads *fp = fn ? fn() : nullptr;
+    if (!fp || fp->magic != FORCEPADS_MAGIC || fp->version != FORCEPADS_VERSION || fp->size < sizeof(forcepads)) {
+        LOG("[matrix_vst] pads: %s\n", fn ? "addin version does not match" : "no surface addin, iPad only");
+        return;
+    }
+    w->fp = fp;
+    w->fp_token = ((uint32_t)(uintptr_t)w ^ (uint32_t)time(nullptr) ^ 0x5a5a1234u) | 1u;
+    w->pad_run.store(true);
+    w->pad_thr = std::thread(pads_loop, w);
+}
+static void pads_close(Plugin *w) {
+    if (!w->pad_run.exchange(false)) return;
+    if (w->pad_thr.joinable()) w->pad_thr.join();
 }
 
 /* ---- MIDI out / Control In (ALSA) ------------------------------------------------ */
@@ -735,6 +805,7 @@ static intptr_t dispatcher(AEffect *ef, int32_t op, int32_t idx, intptr_t v, voi
     switch (op) {
     case effOpen: return 1;
     case effClose: {
+        pads_close(w);
         if (w->web) { w->web->stop(); delete w->web; w->web = nullptr; }
         {
             std::lock_guard<std::mutex> lk(w->mx);
@@ -838,6 +909,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     w->e.rng ^= (uint32_t)time(nullptr) ^ (uint32_t)(uintptr_t)w;
     alsa_open(w);
     web_apply(w);
+    pads_open(w);
 
     AEffect *e = &w->fx;
     std::memset(e, 0, sizeof *e);

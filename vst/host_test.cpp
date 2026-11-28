@@ -5,7 +5,8 @@
  * Covers steps, swing, gate, velocity, probability, ratchets, polymeter, mute/solo by CC, pattern
  * queue at the bar line, program change, NOTE LEARN, stop/locate without hanging notes, skin
  * parameters and their echo to the host, chunk round trip, factory and saved presets, the hub
- * with two instances. Prints PASSED/FAILED. */
+ * with two instances, the Force's pads through a stand-in for mpc-addin-surface's forcepads_api
+ * (exported by this program, built with -rdynamic). Prints PASSED/FAILED. */
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -20,6 +21,24 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include "forcepads.h"
+
+/* stand-in for mpc-addin-surface: the plugin finds it with dlsym(RTLD_DEFAULT) */
+static forcepads g_fp = {FORCEPADS_MAGIC, FORCEPADS_VERSION, (uint32_t)sizeof(forcepads), 1, 0, 0, 0, {}, {}, 0, 0, {}};
+extern "C" __attribute__((visibility("default"))) forcepads *forcepads_api() { return &g_fp; }
+static void fp_push(int kind, int idx, int vel) {
+    const uint32_t w = g_fp.ev_w;
+    g_fp.ev[w % FORCEPADS_EVQ] = {(uint8_t)kind, (uint8_t)idx, (uint8_t)vel, 0};
+    FP_STORE(g_fp.ev_w, w + 1);
+}
+static bool fp_wait(int ms) {   /* until the plugin has taken every event and drawn a new frame */
+    const uint32_t f0 = FP_LOAD(g_fp.frame);
+    for (int i = 0; i < ms; i++) {
+        if (FP_LOAD(g_fp.ev_r) == FP_LOAD(g_fp.ev_w) && FP_LOAD(g_fp.frame) > f0 + 1) return true;
+        usleep(1000);
+    }
+    return false;
+}
 
 struct AEffect;
 typedef intptr_t (*audioMasterCallback)(AEffect *, int32_t, int32_t, intptr_t, void *, float);
@@ -171,6 +190,40 @@ int main(int argc, char **argv) {
         char b[64] = "";
         e->dispatcher(e, 29, 1, 0, b, 0);
         CHECK(!std::strcmp(b, "HOUSE (3 PATTERNS)"), "factory preset 2 named: %s", b);
+    }
+
+    /* ---- the Force's pads (forcepads.h) ---- */
+    {
+        CHECK(fp_wait(500), "pads: the plugin draws frames");
+        CHECK(FP_LOAD(g_fp.owner) != 0, "pads: the plugin claimed them");
+        CHECK(g_fp.rgb[0][0] == 9 && g_fp.rgb[0][1] == 0 && g_fp.rgb[8][0] == 9 && g_fp.rgb[8][1] == 4,
+              "pads: empty steps dim in the track colour (%d,%d,%d)", g_fp.rgb[0][0], g_fp.rgb[0][1], g_fp.rgb[0][2]);
+        CHECK(g_fp.launch[0] == FP_LIGHT_ON && g_fp.launch[1] == FP_LIGHT_DIM && g_fp.launch[2] == FP_LIGHT_ON, "pads: bank 1, follow");
+        fp_push(FP_PAD_ON, 9, 100);           /* track 2, step 2 */
+        fp_push(FP_PAD_OFF, 9, 0);
+        CHECK(fp_wait(500), "pads: event taken");
+        CHECK(g_fp.rgb[9][0] > 60, "pads: the step is on (%d)", g_fp.rgb[9][0]);
+        CHECK(has(http_get("/state?p=0"), "\"vel\":[\"00000000000000000000000000000000"), "pads: kick untouched");
+        fp_push(FP_LAUNCH_ON, 1, 127);        /* tracks 9-16 */
+        CHECK(fp_wait(500), "pads: bank event");
+        CHECK(g_fp.launch[1] == FP_LIGHT_ON && g_fp.rgb[9][0] < 20, "pads: bank 2 shown");
+        fp_push(FP_LAUNCH_ON, 0, 127);
+        fp_push(FP_LAUNCH_ON, 7, 127);        /* hold 8: a pad mutes its track */
+        fp_push(FP_PAD_ON, 8, 90);
+        fp_push(FP_LAUNCH_OFF, 7, 0);
+        CHECK(fp_wait(500), "pads: mute events");
+        CHECK(g_fp.rgb[9][0] == 24 && g_fp.rgb[9][1] == 24, "pads: muted track grey (%d,%d)", g_fp.rgb[9][0], g_fp.rgb[9][1]);
+        fp_push(FP_LAUNCH_ON, 7, 127);
+        fp_push(FP_PAD_ON, 8, 90);
+        fp_push(FP_LAUNCH_OFF, 7, 0);
+        fp_push(FP_PAD_ON, 9, 100);           /* step off again: the tests below start from an empty kit */
+        CHECK(fp_wait(500), "pads: undo");
+        CHECK(g_fp.rgb[9][0] == 9 && g_fp.rgb[9][1] == 4, "pads: back to empty (%d,%d)", g_fp.rgb[9][0], g_fp.rgb[9][1]);
+        fp_push(FP_LAUNCH_ON, 4, 127);        /* page forward: a 16-step pattern has 2 pages */
+        CHECK(fp_wait(500), "pads: page");
+        CHECK(g_fp.launch[2] == FP_LIGHT_DIM && g_fp.launch[3] == FP_LIGHT_DIM && g_fp.launch[4] == FP_LIGHT_OFF, "pads: page 2, follow off");
+        fp_push(FP_LAUNCH_ON, 2, 127);        /* follow on again */
+        CHECK(fp_wait(500), "pads: follow");
     }
 
     /* ---- hub and page ---- */
@@ -414,6 +467,7 @@ int main(int argc, char **argv) {
     CHECK(count_ons() <= count_offs(), "stress: %d ons, %d offs", count_ons(), count_offs());
 
     close_plugin(e);
+    CHECK(FP_LOAD(g_fp.owner) == 0, "pads: released on close");
     unlink(bank);
     std::printf(fails ? "FAILED (%d)\n" : "PASSED\n", fails);
     return fails ? 1 : 0;

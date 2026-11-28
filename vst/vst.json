@@ -2,7 +2,7 @@
   "name": "Matrix",
   "vendor": "lunarscraper",
   "uid": "MtxD",
-  "version": 1000,
+  "version": 2000,
   "so": "matrix.so",
   "effect": true,
   "module": "module.json",

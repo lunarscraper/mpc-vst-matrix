@@ -5,7 +5,7 @@ ist das BLM 16×16 des MIDIbox SEQ. Der Sequencer läuft im Plugin auf der Uhr d
 zum Bearbeiten öffnest du auf dem iPad oder Handy im WLAN. Die Noten gehen über einen eigenen MIDI-Port
 an eine Drum-Spur.
 
-**Status:** Version 0.1.0, offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
+**Status:** Version 0.2.0 (neu: Bedienung auf den Pads der Force über mpc-addin-surface), offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
 Force noch nicht getestet.
 
 ## Was es kann
@@ -70,6 +70,30 @@ quer ist dort aber besser.
 Was du am iPad änderst, siehst du sofort auch auf der Force, und umgekehrt. Mehrere iPads oder
 Handys können gleichzeitig verbunden sein.
 
+## Auf den Pads der Force (ab 0.2.0)
+
+Läuft auf der Force das Addin **mpc-addin-surface 0.5.0** oder neuer mit `matrix_button=5F`, schaltet
+**Stop All** die 64 Clip-Pads auf Matrix um und wieder zurück. Ohne Addin läuft Matrix wie bisher nur
+mit iPad und Skin.
+
+- **Pads:** 8 Spuren × 8 Steps des spielenden Patterns. Jede Zeile ist eine Spur, jede Spalte ein
+  Step. Ein Pad schaltet seinen Step an oder aus (mit TAP VELOCITY).
+- **Farben:** Jede Spur hat ihre eigene Farbe. Ein Step an leuchtet hell (je nach Velocity), ein
+  Step aus gedimmt. Hinter der Länge einer Spur bleiben die Pads dunkel. Das Lauflicht ist weiß, eine
+  stumme Spur grau.
+- **Launch-Tasten** (von oben nach unten):
+
+| Taste | Wirkung |
+|---|---|
+| 1 | Spuren 1–8 |
+| 2 | Spuren 9–16 |
+| 3 | Folgen an/aus (die Seite läuft mit dem Lauflicht mit) |
+| 4 / 5 | Seite zurück / vor (Steps 1–8, 9–16, … 57–64), schaltet Folgen aus |
+| 6 / 7 | Pattern zurück / vor (beim Spielen ab dem nächsten Takt) |
+| 8 halten | ein Pad schaltet die Spur seiner Zeile stumm bzw. wieder laut |
+
+Läuft Matrix mehrfach, malt die erste Instanz auf die Pads.
+
 ## Auf der Force (Skin)
 
 | Tab | Regler |
@@ -109,13 +133,14 @@ sie als „Matrix 2", „Matrix 3" usw.
 |---|---|
 | `vst/matrix_core.h` | Sequencer ohne VST und ALSA: Kit, Patterns, Steps, Wiedergabe, Zustand als Text, Werks-Patterns |
 | `vst/matrix_vst.cpp` | VST2-Hülle (handgeschrieben), PpqClock (aus mpc-vst-drumgen), ALSA-Port und Control In, Presets, Projekt-Chunk |
+| `vst/matrix_pads.h`, `vst/forcepads.h` | die Pads der Force: Bild und Bedienung (8×8), Schnittstelle zu mpc-addin-surface (gleiche Datei dort) |
 | `vst/forcehub.h` | gemeinsamer Hub der Force-Plugins (die gleiche Datei wie in mpc-vst-ccmap) |
 | `vst/matrix_web.h`, `vst/page/index.html` | das Gitter auf dem iPad; `gen_page.py` bettet die Seite als `matrix_page.h` ein |
 | `vst/module.json`, `vst/vst.json`, `vst/layout.conf` | Parameter und Skin für `gen_vst.py` |
 | `vst/captions.py`, `vst/fonts/` | Beschriftungen in Titillium Web (SIL OFL) |
 | `vst/host_test.cpp`, `vst/test.sh` | Offline-Test: Host-Uhr pulsgenau, MIDI über Test-Hooks, Gitter über echtes HTTP |
 
-Build: Actions → „VST release (draft)" → Run workflow (Werkzeuge: sd88me/mpc-vst-plugins, wie bei CC Map).
+Build: Actions → „VST release (draft)" → Run workflow (Werkzeuge: open-mpc/mpc-vst-plugins, wie bei CC Map).
 
 ## Ideen für später
 
