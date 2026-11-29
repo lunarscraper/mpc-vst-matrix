@@ -23,6 +23,7 @@
 #include <mutex>
 #include "forcehub.h"
 #include "matrix_core.h"
+#include "seqhub.h"
 
 namespace mweb {
 
@@ -37,12 +38,60 @@ struct Hooks {
     std::function<bool(int, const std::string &)> preset_save;
     std::function<void(int)> hit;                    /* audition track t */
     std::function<void()> changed;                   /* after an edit: tell the host / redraw */
+    const SeqHubReader *hub = nullptr;               /* the other sequencers (seqhub.h), display only */
 };
+
 
 static inline void hex2(std::string &o, int v) {
     static const char H[] = "0123456789abcdef";
     o += H[(v >> 4) & 15];
     o += H[v & 15];
+}
+
+/* /hub: every live sequencer in the hub. {"src":[{"slot","name","kind":"drum"|"mono","rgb","run","bpm",
+   "lanes":[{"n","len","pos","mute","note","ch","v":hex of len velocities}], mono also "notes","lvl"}]} */
+static inline std::string hub_name(const char *p, int n) {
+    std::string o;
+    for (int i = 0; i < n && p[i]; i++) { const char ch = p[i]; o += (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') ? ch : '_'; }
+    return o;
+}
+static inline std::string hub_json(const SeqHubReader *r) {
+    std::string j = "{\"src\":[";
+    bool first = true;
+    for (int i = 0; r && i < SEQHUB_SLOTS; i++) {
+        SeqHubData dd;
+        if (!r->read(i, dd)) continue;
+        if (!first) j += ',';
+        first = false;
+        char b[160];
+        std::snprintf(b, sizeof b, "{\"slot\":%d,\"name\":\"%s\",\"kind\":\"%s\",\"rgb\":\"#", i, hub_name(dd.name, 16).c_str(),
+                      dd.kind == SEQHUB_MONO ? "mono" : "drum");
+        j += b;
+        for (int k = 0; k < 3; k++) hex2(j, std::min(255, dd.rgb[k] * 2));
+        std::snprintf(b, sizeof b, "\",\"run\":%d,\"bpm\":%.1f,\"lanes\":[", dd.running ? 1 : 0, (double)dd.bpm);
+        j += b;
+        const int nl = std::min((int)dd.nlanes, SEQHUB_LANES);
+        for (int l = 0; l < nl; l++) {
+            const SeqHubLane &ln = dd.lane[l];
+            const int len = std::max(1, std::min((int)ln.len, SEQHUB_STEPS));
+            std::snprintf(b, sizeof b, "%s{\"n\":\"%s\",\"len\":%d,\"pos\":%d,\"mute\":%d,\"note\":%d,\"ch\":%d,\"v\":\"", l ? "," : "",
+                          hub_name(ln.name, 8).c_str(), len, (int)ln.pos, ln.mute ? 1 : 0, (int)ln.note, (int)ln.ch);
+            j += b;
+            for (int s = 0; s < len; s++) hex2(j, dd.vel[l][s]);
+            j += "\"}";
+        }
+        j += ']';
+        if (dd.kind == SEQHUB_MONO && nl > 0) {
+            const int len = std::max(1, std::min((int)dd.lane[0].len, SEQHUB_STEPS));
+            j += ",\"notes\":\"";
+            for (int s = 0; s < len; s++) hex2(j, dd.note[0][s]);
+            j += "\",\"lvl\":\"";
+            for (int s = 0; s < len; s++) hex2(j, dd.aux[1][s]);
+            j += '"';
+        }
+        j += '}';
+    }
+    return j + "]}";
 }
 
 /* caller holds the mutex */
@@ -198,6 +247,10 @@ static inline int route(const Hooks &h, int c, const forcehub::Request &r) {
             e.touch();
         }
         return done(true);
+    }
+    if (r.route == "/hub") {
+        ok_json(c, hub_json(h.hub));
+        return DONE;
     }
     if (r.route == "/notes") {
         { std::lock_guard<std::mutex> lk(*h.mu); e.note_map(r.num("map")); }

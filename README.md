@@ -94,6 +94,23 @@ mit iPad und Skin.
 
 Läuft Matrix mehrfach, malt die erste Instanz auf die Pads.
 
+## Zentrale: die anderen Sequencer sehen (ab 0.3.0)
+
+Euclidier, DrumGen und V-Filter (jeweils die Fassung vom 29.11.2026) melden ihre Spuren laufend an eine
+gemeinsame Zentrale (`/dev/shm/forcehub-seq`, Beschreibung in [docs/SEQHUB.md](docs/SEQHUB.md)).
+Matrix zeigt sie an – **nur anzeigen**, Matrix greift nicht in die anderen Sequencer ein.
+
+- **Pads:** Launch-Taste 2 ein weiteres Mal drücken blättert weiter:
+  Spuren 9–16 → erster Sequencer → zweiter → … → wieder Spuren 9–16. Taste 1 führt immer zurück zu
+  Spuren 1–8.
+  - Drum-Sequencer (Euclidier, DrumGen): Zeilen = Spuren, Spalten = Steps, in der Farbe des Plugins,
+    hell nach Velocity, Lauflicht weiß, stumme Spur grau.
+  - V-Filter: die Noten seines Step-Sequencers als Piano-Roll (oben hoch, unten tief), hell nach Pegel.
+  - Taste 3 (Folgen) und 4/5 (Seite) wirken auch hier. Pads, Pattern- und Mute-Tasten tun nichts.
+  - Wird ein Plugin entfernt, springt die Ansicht zurück zu Spuren 9–16.
+- **iPad:** oben neben dem Titel „Matrix | Zentrale“. Die Zentrale zeigt alle meldenden Sequencer
+  untereinander, jede Spur als Zeile mit Lauflicht.
+
 ## Auf der Force (Skin)
 
 | Tab | Regler |
@@ -134,6 +151,7 @@ sie als „Matrix 2", „Matrix 3" usw.
 | `vst/matrix_core.h` | Sequencer ohne VST und ALSA: Kit, Patterns, Steps, Wiedergabe, Zustand als Text, Werks-Patterns |
 | `vst/matrix_vst.cpp` | VST2-Hülle (handgeschrieben), PpqClock (aus mpc-vst-drumgen), ALSA-Port und Control In, Presets, Projekt-Chunk |
 | `vst/matrix_pads.h`, `vst/forcepads.h` | die Pads der Force: Bild und Bedienung (8×8), Schnittstelle zu mpc-addin-surface (gleiche Datei dort) |
+| `vst/seqhub.h` | Zentrale der Sequencer: Matrix liest hier nur (gleiche Datei in Euclidier, DrumGen, V-Filter) |
 | `vst/forcehub.h` | gemeinsamer Hub der Force-Plugins (die gleiche Datei wie in mpc-vst-ccmap) |
 | `vst/matrix_web.h`, `vst/page/index.html` | das Gitter auf dem iPad; `gen_page.py` bettet die Seite als `matrix_page.h` ein |
 | `vst/module.json`, `vst/vst.json`, `vst/layout.conf` | Parameter und Skin für `gen_vst.py` |

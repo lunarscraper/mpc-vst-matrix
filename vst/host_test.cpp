@@ -22,6 +22,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "forcepads.h"
+#include "seqhub.h"
+#include <atomic>
+#include <thread>
 
 /* stand-in for mpc-addin-surface: the plugin finds it with dlsym(RTLD_DEFAULT) */
 static forcepads g_fp = {FORCEPADS_MAGIC, FORCEPADS_VERSION, (uint32_t)sizeof(forcepads), 1, 0, 0, 0, {}, {}, 0, 0, {}};
@@ -176,6 +179,10 @@ int main(int argc, char **argv) {
     int fd = mkstemp(bank);
     if (fd >= 0) close(fd);
     setenv("MATRIX_PRESETS", bank, 1);
+    char hubp[64];
+    std::snprintf(hubp, sizeof hubp, "/tmp/matrix_test_hub_%d", (int)getpid());
+    unlink(hubp);
+    setenv("SEQHUB_PATH", hubp, 1);   /* the plugin's reader and the stand-in sequencer below share it */
     void *lib = dlopen(argv[1], RTLD_NOW);
     if (!lib) { std::printf("dlopen: %s\n", dlerror()); return 2; }
     t_capture = (capture_t)dlsym(lib, "matrix_test_capture");
@@ -224,6 +231,52 @@ int main(int argc, char **argv) {
         CHECK(g_fp.launch[2] == FP_LIGHT_DIM && g_fp.launch[3] == FP_LIGHT_DIM && g_fp.launch[4] == FP_LIGHT_OFF, "pads: page 2, follow off");
         fp_push(FP_LAUNCH_ON, 2, 127);        /* follow on again */
         CHECK(fp_wait(500), "pads: follow");
+    }
+
+    /* ---- the hub (seqhub.h): another sequencer shown on the pads and at /hub, display only ---- */
+    {
+        SeqHubWriter wr;
+        CHECK(wr.open("Euclidier", SEQHUB_DRUM, 0, 127, 60), "hub: stand-in sequencer opens a slot");
+        SeqHubData &d = wr.draft();
+        d.nlanes = 2;
+        std::strcpy(d.lane[0].name, "L1"); d.lane[0].len = 8; d.lane[0].note = 36; d.lane[0].ch = 10;
+        d.vel[0][0] = 127; d.vel[0][4] = 64;
+        std::strcpy(d.lane[1].name, "L2"); d.lane[1].len = 12; d.lane[1].mute = 1; d.vel[1][2] = 100;
+        d.bpm = 120;
+        wr.commit();
+        std::atomic<bool> beat{true};
+        std::thread hb([&] { while (beat.load()) { wr.commit(); usleep(100000); } });
+        usleep(700000);                        /* the plugin refreshes its source list every 500 ms */
+        fp_push(FP_LAUNCH_ON, 1, 127);        /* tracks 9-16 */
+        fp_push(FP_LAUNCH_ON, 1, 127);        /* again: the first hub source */
+        CHECK(fp_wait(500), "hub: bank events");
+        usleep(60000);
+        CHECK(g_fp.rgb[0][0] == 0 && g_fp.rgb[0][1] == 127 && g_fp.rgb[0][2] == 60, "hub: full step in the plugin colour (%d,%d,%d)", g_fp.rgb[0][0], g_fp.rgb[0][1], g_fp.rgb[0][2]);
+        CHECK(g_fp.rgb[4][1] == 86 && g_fp.rgb[1][1] == 9, "hub: brightness by velocity (%d), empty dim (%d)", g_fp.rgb[4][1], g_fp.rgb[1][1]);
+        CHECK(g_fp.rgb[10][0] == 24 && g_fp.rgb[10][1] == 24 && g_fp.rgb[8][0] == 3, "hub: muted lane grey (%d,%d)", g_fp.rgb[10][0], g_fp.rgb[8][0]);
+        CHECK(g_fp.rgb[16][0] == 0 && g_fp.rgb[16][1] == 0, "hub: rows past the lanes dark");
+        CHECK(g_fp.launch[1] == FP_LIGHT_ON && g_fp.launch[5] == FP_LIGHT_OFF && g_fp.launch[7] == FP_LIGHT_OFF, "hub: launch lights");
+        const std::string st0 = http_get("/state?p=0");
+        fp_push(FP_PAD_ON, 3, 100);           /* display only: nothing changes */
+        fp_push(FP_LAUNCH_ON, 5, 127);
+        CHECK(fp_wait(500), "hub: ignored events taken");
+        CHECK(http_get("/state?p=0") == st0, "hub: pads do not edit Matrix");
+        CHECK(g_fp.rgb[3][1] == 9, "hub: nor the source (%d)", g_fp.rgb[3][1]);
+        const std::string hj = http_get("/hub");
+        CHECK(has(hj, "\"name\":\"Euclidier\",\"kind\":\"drum\",\"rgb\":\"#00fe78\""), "hub json: %.160s", hj.c_str());
+        CHECK(has(hj, "{\"n\":\"L1\",\"len\":8,\"pos\":-1,\"mute\":0,\"note\":36,\"ch\":10,\"v\":\"7f00000040000000\"}"), "hub json: lane 1");
+        CHECK(has(hj, "\"mute\":1") && has(hj, "\"len\":12"), "hub json: lane 2");
+        d.running = 1; d.lane[0].pos = 4;
+        usleep(200000);
+        CHECK(g_fp.rgb[4][0] == 127 && g_fp.rgb[4][1] == 127, "hub: playhead white on a hit");
+        CHECK(has(http_get("/hub"), "\"run\":1"), "hub json: running");
+        beat.store(false); hb.join();
+        wr.close();
+        usleep(200000);
+        CHECK(g_fp.launch[1] == FP_LIGHT_ON && g_fp.rgb[0][1] != 127, "hub: source gone, back to tracks 9-16");
+        CHECK(has(http_get("/hub"), "{\"src\":[]}"), "hub json: empty");
+        fp_push(FP_LAUNCH_ON, 0, 127);        /* tracks 1-8 for the rest */
+        CHECK(fp_wait(500), "hub: back to bank 1");
     }
 
     /* ---- hub and page ---- */
@@ -469,6 +522,7 @@ int main(int argc, char **argv) {
     close_plugin(e);
     CHECK(FP_LOAD(g_fp.owner) == 0, "pads: released on close");
     unlink(bank);
+    unlink(hubp);
     std::printf(fails ? "FAILED (%d)\n" : "PASSED\n", fails);
     return fails ? 1 : 0;
 }

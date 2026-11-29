@@ -80,14 +80,29 @@ input[type=text] { width: 100%; font: 16px var(--sans); color: var(--fg); backgr
 .presets button.cur { border-color: var(--on); }
 .err { color: var(--warn); font-size: 13px; min-height: 16px; }
 @media (max-width: 600px) { .board { grid-template-columns: 64px 1fr; } .head .ms { display: none; } .head .nm { font-size: 10px; padding: 0 3px; } .seg button { padding: 7px 8px; } }
+/* Zentrale: the other sequencers in the hub (seqhub.h), display only */
+.hub { display: none; gap: 14px; padding-top: 4px; }
+body.hubview .hub { display: grid; }
+body.hubview #board, body.hubview #pats, body.hubview #ctl, body.hubview .foot { display: none; }
+.src { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px; display: grid; gap: 5px; }
+.src h3 { margin: 0 0 4px; font: 700 15px var(--sans); display: flex; gap: 8px; align-items: baseline; }
+.src h3 small { font: 500 12px var(--mono); color: var(--muted); }
+.lane { display: grid; grid-template-columns: 64px 1fr; gap: 6px; align-items: center; }
+.lane .ln { font: 600 11px var(--mono); color: var(--muted); overflow: hidden; white-space: nowrap; }
+.lane.mute .ln { text-decoration: line-through; }
+.steps { display: grid; gap: 2px; }
+.steps i { display: block; height: 18px; border-radius: 3px; background: var(--off); font: 600 8px var(--mono); color: #0008; text-align: center; line-height: 18px; font-style: normal; overflow: hidden; }
+.steps i.head { outline: 2px solid var(--fg); outline-offset: -2px; }
+.hubempty { color: var(--muted); font-size: 14px; padding: 20px 4px; }
 </style>
 </head>
 <body>
 <header>
   <div class="row"><a class="home" href="/" aria-label="Alle Plugins">&#8962;</a><span class="title">Matrix</span>
+    <span class="seg" id="views"><button data-v="0" aria-pressed="true">Matrix</button><button data-v="1">Zentrale</button></span>
     <span class="where stop" id="where">–</span></div>
   <div class="pats" id="pats"></div>
-  <div class="row">
+  <div class="row" id="ctl">
     <span class="seg" id="modes"><button data-m="0" aria-pressed="true">Noten</button><button data-m="1">Velocity</button><button data-m="2">Chance</button><button data-m="3">Ratchet</button></span>
     <span class="spacer"></span>
     <span class="seg" id="pages"><button data-p="0" aria-pressed="true">1</button><button data-p="1">2</button><button data-p="2">3</button><button data-p="3">4</button></span>
@@ -95,6 +110,7 @@ input[type=text] { width: 100%; font: 16px var(--sans); color: var(--fg); backgr
   </div>
 </header>
 <div class="board" id="board"><div class="heads" id="heads"></div><div class="cells" id="cells"></div></div>
+<div class="hub" id="hub"></div>
 <div class="err" id="err"></div>
 <div class="foot">
   <div class="card">
@@ -428,6 +444,49 @@ async function poll() {
   } else $("err").textContent = "keine Verbindung zur Force";
   setTimeout(poll, j ? 100 : 1000);
 }
+/* ---- Zentrale: the other sequencers, display only ---- */
+let hubOn = false, hubTimer = 0;
+function hexs(h) { const o = []; for (let i = 0; i + 1 < h.length; i += 2) o.push(parseInt(h.substr(i, 2), 16)); return o; }
+function mix(rgb, a) {   /* rgb "#rrggbb" over the off colour, a 0..1 */
+  const c = [1, 3, 5].map(i => parseInt(rgb.substr(i, 2), 16)), b = [36, 39, 45];
+  return "rgb(" + c.map((v, i) => Math.round(b[i] + (v - b[i]) * a)).join(",") + ")";
+}
+function drawHub(j) {
+  const box = $("hub");
+  if (!j.src.length) { box.innerHTML = '<div class="hubempty">Kein anderer Sequencer meldet sich. Euclidier, DrumGen oder V-Filter laden, dann erscheinen sie hier.</div>'; return; }
+  let h = "";
+  for (const s of j.src) {
+    h += '<div class="src"><h3><span style="color:' + s.rgb + '">' + s.name + '</span><small>' + (s.run ? "läuft" : "steht") + (s.bpm ? " · " + s.bpm.toFixed(0) + " BPM" : "") + '</small></h3>';
+    const notes = s.notes ? hexs(s.notes) : null, lvl = s.lvl ? hexs(s.lvl) : null;
+    for (const l of s.lanes) {
+      const v = hexs(l.v);
+      h += '<div class="lane' + (l.mute ? " mute" : "") + '"><span class="ln">' + l.n + (s.kind === "drum" ? " " + l.note : "") + '</span><div class="steps" style="grid-template-columns:repeat(' + l.len + ',minmax(0,1fr))">';
+      for (let i = 0; i < l.len; i++) {
+        const on = v[i] > 0, a = on ? (l.mute ? .25 : .35 + .65 * (lvl ? lvl[i] / 127 : v[i] / 127)) : 0;
+        const txt = notes && on && l.len <= 32 ? NN[notes[i] % 12] + (Math.floor(notes[i] / 12) - 2) : "";
+        h += '<i class="' + (s.run && l.pos === i ? "head" : "") + '" style="background:' + (on ? mix(s.rgb, a) : "") + '">' + txt + '</i>';
+      }
+      h += '</div></div>';
+    }
+    h += '</div>';
+  }
+  box.innerHTML = h;
+}
+async function pollHub() {
+  if (!hubOn) return;
+  let j = null;
+  try { const r = await fetch("/hub", {cache: "no-store"}); if (r.ok) j = await r.json(); } catch (e) {}
+  if (j) drawHub(j);
+  hubTimer = setTimeout(pollHub, j ? 150 : 1000);
+}
+$("views").addEventListener("click", ev => {
+  const b = ev.target.closest("button"); if (!b) return;
+  hubOn = b.dataset.v === "1";
+  [...$("views").children].forEach(x => x.setAttribute("aria-pressed", x === b ? "true" : "false"));
+  document.body.classList.toggle("hubview", hubOn);
+  clearTimeout(hubTimer);
+  if (hubOn) pollHub();
+});
 sizeCells();
 poll();
 </script>

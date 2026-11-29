@@ -92,7 +92,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5 };
 
-#define BUILD_ID "matrix-0.2.0"
+#define BUILD_ID "matrix-0.3.0"
 static FILE *g_log;
 static std::mutex g_log_lock;
 #define LOG(...) do { std::lock_guard<std::mutex> lg_(g_log_lock); if (g_log) { std::fprintf(g_log, __VA_ARGS__); std::fflush(g_log); } } while (0)
@@ -181,6 +181,8 @@ struct Plugin {
     std::atomic<bool> pad_run{false};
     std::thread pad_thr;
     PadView pv;                          /* pad thread only */
+    SeqHubReader hubr;                   /* the other sequencers (seqhub.h), read-only; opened in pads_open */
+    bool hub_ok = false;
     /* diagnostics */
     long blocks = 0, no_ti = 0, ctl_in = 0, ctl_used = 0;
     double t_last_log = 0, last_ppq = 0, last_tempo = 0;
@@ -379,9 +381,22 @@ static void pads_loop(Plugin *w) {
     uint32_t frame = 0;
     bool owner = false;
     uint8_t rgb[64][3], launch[8];
+    int srcs[SEQHUB_SLOTS], nsrc = 0;
+    uint64_t srcs_ms = 0;
+    SeqHubData hd;                       /* the shown hub source, this frame */
     while (w->pad_run.load()) {
         usleep(15000);
         const uint64_t now = (uint64_t)now_ms();
+        if (w->hub_ok && now - srcs_ms >= 500) {   /* which sequencers are alive */
+            srcs_ms = now;
+            nsrc = 0;
+            for (int i = 0; i < SEQHUB_SLOTS; i++) if (w->hubr.read(i, hd)) srcs[nsrc++] = i;
+        }
+        bool have_hub = false;
+        if (w->pv.hub >= 0) {
+            have_hub = w->hub_ok && w->hubr.read(w->pv.hub, hd);
+            if (!have_hub) w->pv.lost_hub();
+        }
         uint32_t cur = FP_LOAD(fp->owner);
         if (cur != w->fp_token) {
             if (owner) { owner = false; LOG("[matrix_vst] pads: another plugin paints the pads now\n"); }
@@ -398,11 +413,17 @@ static void pads_loop(Plugin *w) {
             const uint32_t wr = FP_LOAD(fp->ev_w);
             for (; r != wr; r++) {
                 const uint32_t rev = w->e.rev;
-                w->pv.apply(w->e, fp->ev[r % FORCEPADS_EVQ]);
+                const int was = w->pv.hub;
+                w->pv.apply(w->e, fp->ev[r % FORCEPADS_EVQ], srcs, nsrc, have_hub ? &hd : nullptr);
                 edited |= w->e.rev != rev;
+                if (w->pv.hub != was) {
+                    have_hub = w->pv.hub >= 0 && w->hubr.read(w->pv.hub, hd);
+                    if (w->pv.hub >= 0 && !have_hub) w->pv.lost_hub();
+                    if (have_hub) LOG("[matrix_vst] pads: showing %.16s from the hub\n", hd.name);
+                }
             }
             FP_STORE(fp->ev_r, r);
-            w->pv.render(w->e, rgb, launch);
+            w->pv.render(w->e, rgb, launch, have_hub ? &hd : nullptr);
         }
         if (edited) w->redisplay.store(true);
         std::memcpy(fp->rgb, rgb, sizeof rgb);
@@ -555,6 +576,7 @@ static void web_apply(Plugin *w) {
         h.preset_save = [w](int n, const std::string &nm) { return slot_save(w, n, nm); };
         h.hit = [w](int t) { w->hits.fetch_or(1u << t); };
         h.changed = [w] { w->redisplay.store(true); };
+        h.hub = w->hub_ok ? &w->hubr : nullptr;
         w->web = new forcehub::Server();
         w->web->id = "matrix";
         w->web->name = "Matrix";
@@ -908,6 +930,8 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     w->e.out_ctx = w;
     w->e.rng ^= (uint32_t)time(nullptr) ^ (uint32_t)(uintptr_t)w;
     alsa_open(w);
+    w->hub_ok = w->hubr.open();
+    LOG("[matrix_vst] hub: %s\n", w->hub_ok ? "reading the other sequencers" : "no hub (shared memory failed)");
     web_apply(w);
     pads_open(w);
 
