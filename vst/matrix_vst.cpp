@@ -97,7 +97,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5 };
 
-#define BUILD_ID "matrix-0.4.0"
+#define BUILD_ID "matrix-0.5.0"
 static FILE *g_log;
 static std::mutex g_log_lock;
 #define LOG(...) do { std::lock_guard<std::mutex> lg_(g_log_lock); if (g_log) { std::fprintf(g_log, __VA_ARGS__); std::fflush(g_log); } } while (0)
@@ -141,16 +141,21 @@ static bool ppq_clock_block(PpqClock *c, double ppq, double tempo, double sr, in
 /* ---- the parameters, by key (module.json) ------------------------------------------ */
 enum {
     PATTERN, SWING, GATE, TAP_VEL, STATUS, STEPS, TRACK, NOTE, CHANNEL, LENGTH, MUTE, SOLO,
-    LEARN, CLEAR, CTL_CH, WEB, WEB_ADDR, PRESET, LOAD, SAVE, NKEYS
+    LEARN, CLEAR, CTL_CH, WEB, WEB_ADDR, PRESET, LOAD, SAVE,
+    CHAIN_GO, CHAIN_NEXT, CHAIN_ARR, CHAIN_END, CHAIN_STATUS, CHAIN_LIST, NKEYS
 };
 static const char *const KEYS[NKEYS] = {
     "pattern", "swing", "gate", "tap_vel", "status", "steps", "track", "note", "channel", "length", "mute", "solo",
     "learn", "clear", "ctl_ch", "web", "web_addr", "preset", "load", "save",
+    "chain_go", "chain_next", "chain_arr", "chain_end", "chain_status", "chain_list",
 };
 static int IDX[NKEYS];
 static int KEY_OF[NPARAMS];   /* PARAMS[] position -> key enum, -1 = not ours (popup flags) */
-static bool is_trigger(int k) { return k == LEARN || k == CLEAR || k == LOAD || k == SAVE; }
-static bool is_readout(int k) { return k == STATUS || k == STEPS || k == WEB_ADDR; }
+static bool is_trigger(int k) {
+    return k == LEARN || k == CLEAR || k == LOAD || k == SAVE || k == CHAIN_NEXT || k == CHAIN_ARR;
+}
+static bool is_readout(int k) { return k == STATUS || k == STEPS || k == WEB_ADDR || k == CHAIN_STATUS || k == CHAIN_LIST; }
+#define ARR_ARM_MS 5000.0   /* KETTE tab: ARR writes on the second press within this time */
 
 #define NSLOTS 32
 
@@ -190,6 +195,7 @@ struct Plugin {
     bool hub_ok = false;
     chain::Runner *chain = nullptr;      /* scene chain (clipchain.h): config + worker thread */
     unsigned chain_rev = 0;              /* last chain revision the display showed (audio thread) */
+    std::atomic<double> arr_armed{0.0};  /* KETTE tab: time of the first ARR press, 0 = not armed */
     /* diagnostics */
     long blocks = 0, no_ti = 0, ctl_in = 0, ctl_used = 0;
     double t_last_log = 0, last_ppq = 0, last_tempo = 0;
@@ -237,10 +243,16 @@ static int ui_value(Plugin *w, int k) {
     case CTL_CH: return e.ctl_ch;
     case WEB: return e.web;
     case PRESET: return w->cur.load() + 1;
+    case CHAIN_END: return w->chain ? w->chain->config().end : 0;
+    case CHAIN_GO: return w->chain && w->chain->running() ? 1 : 0;
     default: return 0;
     }
 }
-static bool reportable(int i) { const int k = KEY_OF[i]; return k >= 0 && !is_trigger(k) && !is_readout(k); }
+/* the chain's run state and end mode are not automated: a project restores them from the chunk, never by a value */
+static bool reportable(int i) {
+    const int k = KEY_OF[i];
+    return k >= 0 && !is_trigger(k) && !is_readout(k) && k != CHAIN_GO && k != CHAIN_END;
+}
 
 /* ---------------------------------------------------------------------------
  * Preset bank (pattern of mpc-vst-ccmap / -rattler): NSLOTS presets shared by every instance and
@@ -670,6 +682,7 @@ static void processReplacing(AEffect *ef, float **in, float **out, int32_t n) {
     }
     const double t1 = now_ms();
     if (w->redisplay.exchange(false)) any = true;
+    { const double a = w->arr_armed.load(); if (a > 0.0 && t1 - a >= ARR_ARM_MS) { w->arr_armed.store(0.0); any = true; } }
     if (w->chain) { const unsigned cr = w->chain->rev(); if (cr != w->chain_rev) { w->chain_rev = cr; any = true; } }
     if (playing && t1 - w->t_display > 250.0) any = true;    /* STATUS follows the bar */
     if (any) { w->t_display = t1; w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f); }
@@ -706,6 +719,19 @@ static void setParameter(AEffect *ef, int32_t i, float n) {
         const bool rising = dn && !w->down[i];   /* an echo of our own automate must not fire again */
         w->down[i] = dn;
         if (!rising) return;
+        if (key == CHAIN_NEXT || key == CHAIN_ARR) {
+            if (w->chain) {
+                if (key == CHAIN_NEXT) w->chain->next();
+                else {   /* ARR overwrites the Main rows: the second press within ARR_ARM_MS writes */
+                    const double t = now_ms(), a = w->arr_armed.load();
+                    if (a > 0.0 && t - a < ARR_ARM_MS) { w->arr_armed.store(0.0); w->chain->arrange(); }
+                    else w->arr_armed.store(t);
+                }
+            }
+            w->release[i] = 1;
+            w->redisplay.store(true);
+            return;
+        }
         if (key == LOAD) { slot_load(w, w->cur.load()); web_apply(w); }
         else if (key == SAVE) slot_save(w, w->cur.load(), "");
         else {
@@ -717,6 +743,29 @@ static void setParameter(AEffect *ef, int32_t i, float n) {
         }
         w->release[i] = 1;
         w->redisplay.store(true);
+        return;
+    }
+    if (key == CHAIN_GO) {    /* STOP | START segments: start or stop the chain (its state is the Runner's) */
+        const bool on = norm_to_ui(p, n) != 0;
+        if (w->chain && on != w->chain->running()) {
+            w->arr_armed.store(0.0);
+            if (on) w->chain->start(); else w->chain->stop();
+        }
+        w->redisplay.store(true);
+        popup_picked(w->open, w->release, i);
+        return;
+    }
+    if (key == CHAIN_END) {   /* the chain's end mode lives in the Runner, not in the engine */
+        if (w->chain) {
+            int u = norm_to_ui(p, n);
+            const int c = w->chain->config().end;
+            const float pos = clamp01(n) * (p->nopts - 1);
+            if (std::fabs(pos - std::round(pos)) > 0.001f) u = clampi(c + (pos > c ? 1 : -1), 0, p->nopts - 1);
+            if (u != c) { chain::Config cc = w->chain->config(); cc.end = u; w->chain->set_config(cc); }
+            w->sent[i] = u;
+        }
+        w->redisplay.store(true);
+        popup_picked(w->open, w->release, i);
         return;
     }
     bool nudge = false;
@@ -772,6 +821,33 @@ static void note_name(char *b, size_t n, int note) {
     static const char *const N[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
     std::snprintf(b, n, "%d  %s%d", note, N[note % 12], note / 12 - 2);   /* 60 = C3, as on the MPC */
 }
+/* KETTE tab: what the chain does now, and the chain itself ("1x4 > 2x2 > 3x1 | LOOP", the running step in [ ]) */
+static void chain_status_text(Plugin *w, char *buf, size_t n) {
+    const double a = w->arr_armed.load();
+    if (a > 0.0 && now_ms() - a < ARR_ARM_MS) { std::snprintf(buf, n, "ARR nochmal = Main ueberschreiben"); return; }
+    if (!w->chain) { std::snprintf(buf, n, "-"); return; }
+    const chain::View v = w->chain->view();
+    std::snprintf(buf, n, "%s", v.status.c_str());
+}
+static void chain_list_text(Plugin *w, char *buf, size_t n) {
+    buf[0] = 0;
+    if (!w->chain) return;
+    const chain::Config c = w->chain->config();
+    if (c.n <= 0) { std::snprintf(buf, n, "leer - am iPad einstellen"); return; }
+    const chain::View v = w->chain->view();
+    static const char *const END[3] = {"LOOP", "STOP", "HOLD"};
+    std::string t;
+    char b[24];
+    for (int i = 0; i < c.n; i++) {
+        const bool cur = v.run && i == v.step;
+        std::snprintf(b, sizeof b, "%s%s%dx%d%s", i ? " " : "", cur ? "[" : "", c.st[i].row, c.st[i].rep, cur ? "]" : "");
+        t += b;
+    }
+    t += " | ";
+    t += END[clampi(c.end, 0, 2)];
+    if (t.size() + 1 > n) t = t.substr(0, n - 4) + "...";
+    std::snprintf(buf, n, "%s", t.c_str());
+}
 static void display(Plugin *w, int idx, char *buf, size_t n) {
     const param_t *pp = &PARAMS[idx];
     const int key = KEY_OF[idx];
@@ -780,6 +856,13 @@ static void display(Plugin *w, int idx, char *buf, size_t n) {
     if (key < 0 || is_trigger(key)) return;
     if (key == PRESET) { std::snprintf(buf, n, "%d %s", w->cur.load() + 1, slot_title(clampi(w->cur.load(), 0, NSLOTS - 1)).c_str()); return; }
     if (key == WEB_ADDR) { std::snprintf(buf, n, "%s", w->web ? w->web->address().c_str() : "OFF"); return; }
+    if (key == CHAIN_STATUS) { chain_status_text(w, buf, n); return; }
+    if (key == CHAIN_LIST) { chain_list_text(w, buf, n); return; }
+    if (key == CHAIN_END || key == CHAIN_GO) {
+        const int u = key == CHAIN_GO ? (w->chain && w->chain->running()) : (w->chain ? w->chain->config().end : 0);
+        std::snprintf(buf, n, "%s", pp->opts[clampi(u, 0, pp->nopts - 1)]);
+        return;
+    }
     std::lock_guard<std::mutex> lk(w->mx);
     const Engine &e = w->e;
     const int t = e.sel;

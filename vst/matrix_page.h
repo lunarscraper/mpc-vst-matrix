@@ -16,6 +16,7 @@ static const char MATRIX_PAGE[] = R"MATRIXPAGE(<!doctype html>
   --off: #24272d; --off2: #2c3037; --dead: #18191c; --on: #3ccf8e; --hot: #c8ffe6; --warn: #ffb547;
   --sans: -apple-system, system-ui, "Segoe UI", sans-serif; --mono: ui-monospace, Menlo, monospace; }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body, button, input { touch-action: manipulation; }   /* no double-tap zoom on the iPad */
 html, body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
 body { padding: env(safe-area-inset-top, 0) 10px calc(env(safe-area-inset-bottom, 0) + 20px); -webkit-user-select: none; user-select: none; }
 button { font: 600 13px var(--sans); color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; cursor: pointer; }
@@ -152,7 +153,7 @@ body.chainview #board, body.chainview #pats, body.chainview #ctl, body.chainview
 <div class="foot">
   <div class="card">
     <div class="row"><span class="lbl">Pattern tippen</span><span class="seg" id="tapmode"><button data-t="0" aria-pressed="true">Spielen + bearbeiten</button><button data-t="1">Nur bearbeiten</button></span>
-      <span class="spacer"></span><button id="pname">Name</button><button id="pcopy">Kopieren nach …</button><button id="pclear">Leeren</button></div>
+      <span class="spacer"></span><button id="pname">Name</button><button id="pcopy">Kopieren nach …</button><button id="pclear">Leeren</button><button id="pclearall">Alle 16 leeren</button></div>
     <div class="sl"><span>Swing</span><input type="range" id="swing" min="50" max="75"><b id="swing_v"></b></div>
     <div class="sl"><span>Gate</span><input type="range" id="gate" min="5" max="95"><b id="gate_v"></b></div>
     <div class="sl"><span>Tipp-Velocity</span><input type="range" id="tv" min="1" max="127"><b id="tv_v"></b></div>
@@ -388,6 +389,7 @@ $("map1").onclick = () => send("/notes?map=1").then(loadState);
 $("unmute").onclick = () => send("/track?t=-1&mute=0", () => S.tracks.forEach(x => x.m = 0));
 $("unsolo").onclick = () => send("/track?t=-1&solo=0", () => S.tracks.forEach(x => x.s = 0));
 $("pclear").onclick = () => { if (confirm("Pattern " + (edit + 1) + " leeren?")) send("/pat?clear=" + edit).then(loadState); };
+$("pclearall").onclick = () => { if (confirm("Alle 16 Patterns leeren?\nDas Kit (Namen, Noten, Kanäle) bleibt. Danach spielt Matrix nichts mehr, bis du Steps setzt.")) send("/pat?clearall=1").then(loadState); };
 $("pcopy").onclick = () => {
   const to = parseInt(prompt("Pattern " + (edit + 1) + " kopieren nach (1–16):", String(edit + 2 > 16 ? 1 : edit + 2)), 10);
   if (to >= 1 && to <= 16) send("/pat?copy=" + edit + "&to=" + (to - 1)).then(loadState);

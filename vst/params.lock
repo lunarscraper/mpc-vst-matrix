@@ -18,3 +18,9 @@ web_addr
 preset
 load
 save
+chain_go
+chain_next
+chain_arr
+chain_end
+chain_status
+chain_list

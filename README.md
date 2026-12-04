@@ -5,7 +5,7 @@ ist das BLM 16×16 des MIDIbox SEQ. Der Sequencer läuft im Plugin auf der Uhr d
 zum Bearbeiten öffnest du auf dem iPad oder Handy im WLAN. Die Noten gehen über einen eigenen MIDI-Port
 an eine Drum-Spur.
 
-**Status:** Version 0.4.0 (neu: Kette – Szenen der Force-Clip-Matrix nacheinander, live oder als Arrangement), 0.2.0 (neu: Bedienung auf den Pads der Force über mpc-addin-surface), offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
+**Status:** Version 0.5.0 (Force-Look in Grün nach Rattler 1.1, größere Bedienelemente, neuer Tab KETTE auf der Force), 0.4.1 (Alle 16 Patterns leeren, kein Doppeltipp-Zoom auf dem iPad, Kette stoppt mit der Force), 0.4.0 (Kette – Szenen der Force-Clip-Matrix nacheinander, live oder als Arrangement), 0.2.0 (neu: Bedienung auf den Pads der Force über mpc-addin-surface), offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
 Force noch nicht getestet.
 
 ## Was es kann
@@ -63,7 +63,8 @@ quer ist dort aber besser.
   Note (±1, ±12), Kanal und Länge ein (Schnellwahl 8–64 oder für alle Spuren). Außerdem gibt es
   **Lernen**, **Schieben** (Rotation um einen Step), **Wiederholen bis 64** (füllt einen 16er-Beat für
   Variationen auf 64 Steps auf) und **Spur leeren**.
-- **Unten:** Pattern benennen, kopieren und leeren, Swing, Gate und die Velocity neuer Steps,
+- **Unten:** Pattern benennen, kopieren und leeren, **Alle 16 leeren** (alle Patterns auf einmal, das Kit
+  bleibt – praktisch, wenn Matrix nur die Kette steuern und selbst nichts spielen soll), Swing, Gate und die Velocity neuer Steps,
   Notenbelegung (36–51 oder General MIDI), alle Mutes oder Solos aus, Presets laden und speichern
   (mit Namen).
 
@@ -129,8 +130,8 @@ Bearbeitet wird auf dem iPad: oben **Kette** (neben „Matrix | Zentrale“).
 - **Live:** ▶ Start, ■ Stop, ⏭ Nächster Schritt. Matrix zählt die Durchläufe und startet die nächste Szene
   im letzten Takt des letzten Durchlaufs; die Launch-Quantisierung der Force (**1 Bar**) setzt den Wechsel
   genau auf das Ende. Der laufende Schritt ist grün umrandet, der nächste orange, darunter „Durchlauf 2/4“.
-  STATUS auf der Force zeigt die Kette, solange sie läuft. Startet man von Hand eine andere Szene, hält
-  die Kette an.
+  STATUS auf der Force zeigt die Kette, solange sie läuft. Startet man von Hand eine andere Szene oder
+  stoppt die Force, hält die Kette an (vor dem ersten Play wartet sie).
 - **Ins Arrangement schreiben (ARR):** dieselbe Kette als Noten in die **Main-Spuren** aller Notenspuren
   (Drum, Plugin, MIDI, Keygroup), ohne Aufnahme. Jeder Clip wiederholt sich mit seiner eigenen Länge über
   die Länge des Schritts. Die Noten der Main-Spur werden über die Länge der Kette ersetzt; Undo auf der
@@ -147,11 +148,20 @@ Bridge), Test `vst/chain_test.cpp` (simulierte Force mit 1-Takt-Quantisierung).
 | Tab | Regler |
 |---|---|
 | MAIN | PATTERN, SWING, GATE, TAP VELOCITY; STATUS (Takt, Pattern, nächstes Pattern), die ersten 16 Steps der gewählten Spur als Text |
+| KETTE | STOP / START (Kette läuft oder steht, CC 38), WEITER (nächster Schritt, CC 39), ARR (zweimal tippen binnen 5 s: schreibt die Kette in die Main-Spuren); JETZT (Schritt, Szene, Durchlauf oder Meldung), die Kette selbst („1x4 [2x2] 3x1 \| LOOP“, der laufende Schritt in Klammern), ENDE (LOOP / STOP / HOLD) |
 | TRACK | TRACK (Auswahl), NOTE, CHANNEL, LENGTH (im spielenden Pattern), MUTE, SOLO, LEARN NOTE, CLEAR TRACK |
 | SETUP | CONTROL CH, PHONE VIEW, Adresse für das iPad |
 | PRESET | PRESET, LOAD, SAVE (auch über die Preset-Liste der Force) |
 
-Die Q-Links folgen der Reihenfolge der Regler.
+Die Q-Links folgen der Reihenfolge der Regler (KETTE: ENDE).
+
+**Force-Look (ab 0.5.0):** wie mpc-vst-rattler 1.1, hier in Grün: große Schrift, große runde Tasten und
+Segmente, Bogen-Regler, eigene Seite mit Verlauf und dunklen Feldern. Technik: `vst/force_look.py` läuft als
+`skin_post` von `gen_vst.py` und malt die Bilder des Generators neu; die Zeilen `#@look`, `#@title`, `#@frame`,
+`#@text` in `layout.conf` zeichnet es. Bearbeitet wird die Kette weiter am iPad; auf der Force nur starten,
+weiterschalten, ARR und das Ende. Der Workflow nutzt jetzt wie Rattler open-mpc/mpc-vst-plugins
+Stand 1af05b9 (Installation nach `VST2 Plugins` ab MPC OS 3.10.1). Nach dem Installieren die Force einmal neu starten: MPC lädt einen
+geänderten Skin erst nach einem Neustart.
 
 ## Steuern per MIDI (Control Ch, Voreinstellung 14)
 
@@ -187,7 +197,7 @@ sie als „Matrix 2", „Matrix 3" usw.
 | `vst/forcehub.h` | gemeinsamer Hub der Force-Plugins (die gleiche Datei wie in mpc-vst-ccmap) |
 | `vst/matrix_web.h`, `vst/page/index.html` | das Gitter auf dem iPad; `gen_page.py` bettet die Seite als `matrix_page.h` ein |
 | `vst/module.json`, `vst/vst.json`, `vst/layout.conf` | Parameter und Skin für `gen_vst.py` |
-| `vst/captions.py`, `vst/fonts/` | Beschriftungen in Titillium Web (SIL OFL) |
+| `vst/force_look.py`, `vst/fonts/` | Force-Look des Skins (aus mpc-vst-rattler), Schrift DejaVu Sans Bold |
 | `vst/host_test.cpp`, `vst/test.sh` | Offline-Test: Host-Uhr pulsgenau, MIDI über Test-Hooks, Gitter über echtes HTTP |
 
 Build: Actions → „VST release (draft)" → Run workflow (Werkzeuge: open-mpc/mpc-vst-plugins, wie bei CC Map).

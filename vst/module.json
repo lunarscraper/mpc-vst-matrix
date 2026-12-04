@@ -20,6 +20,12 @@
     {"key": "web_addr", "name": "Phone Address", "min": 0, "max": 1},
     {"key": "preset", "name": "Preset", "min": 1, "max": 32},
     {"key": "load", "name": "Load", "access": "write"},
-    {"key": "save", "name": "Save", "access": "write"}
+    {"key": "save", "name": "Save", "access": "write"},
+    {"key": "chain_go", "name": "Chain Run", "options": ["STOP", "START"]},
+    {"key": "chain_next", "name": "Chain Next", "access": "write"},
+    {"key": "chain_arr", "name": "Chain ARR", "access": "write"},
+    {"key": "chain_end", "name": "Chain End", "options": ["LOOP", "STOP", "HOLD"]},
+    {"key": "chain_status", "name": "Chain Status", "min": 0, "max": 1},
+    {"key": "chain_list", "name": "Chain", "min": 0, "max": 1}
   ]
 }

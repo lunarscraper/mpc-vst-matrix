@@ -10,7 +10,7 @@
  *   GET /track?t[&note][&ch][&name][&mute][&solo]   kit (t=-1 with mute/solo: all tracks)
  *   GET /learn?t                NOTE LEARN for track t (-1 cancels)
  *   GET /hit?t                  audition the track's note
- *   GET /pat?play=N | clear=N | copy=A&to=B | p=N&name=X
+ *   GET /pat?play=N | clear=N | clearall=1 | copy=A&to=B | p=N&name=X
  *   GET /edit?op=clear|rot|repeat&p&t[&d][&n]
  *   GET /glob?[swing][gate][tv][cc]
  *   GET /notes?map=0|1          note map 36..51 / GM
@@ -241,6 +241,7 @@ static inline int route(const Hooks &h, int c, const forcehub::Request &r) {
         {
             std::lock_guard<std::mutex> lk(*h.mu);
             if (r.has("play")) e.select_play(r.num("play"));
+            else if (r.has("clearall")) { e.all_off(); for (int q = 0; q < mtx::NPAT; q++) e.clear_pattern(q); }
             else if (r.has("clear")) { const int q = r.num("clear"); if (q == e.play) e.all_off(); e.clear_pattern(q); }
             else if (r.has("copy")) e.copy_pattern(r.num("copy"), r.num("to", -1));
             else if (r.has("name")) e.set_pattern_name(p, r.arg("name"));

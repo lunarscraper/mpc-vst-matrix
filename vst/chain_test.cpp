@@ -107,6 +107,17 @@ int main() {
         tr.feed(sim.snap());
         CHECK(!tr.run, "hand-launched scene stops the chain: %s", tr.msg.c_str());
     }
+    /* Stop on the Force ends a running chain; before the first Play it waits */
+    {
+        Sim sim; Tracker tr;
+        sim.launch(tr.begin(c, 0).row);
+        Snapshot idle; idle.playing = false;
+        tr.feed(idle);
+        CHECK(tr.run && tr.msg == "wartet auf Play", "waits for Play: %s", tr.msg.c_str());
+        run(sim, tr, 3 * BAR, 80);
+        tr.feed(idle);
+        CHECK(!tr.run, "Force stopped -> chain stopped: %s", tr.msg.c_str());
+    }
     /* ARR arithmetic: row 1 = 4 bars (track's clip 1 bar -> repeated 4x per pass), row 2 = 2 bars */
     {
         Config d; d.parse("1x2.2x1");

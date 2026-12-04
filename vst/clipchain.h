@@ -119,7 +119,11 @@ public:
             for (auto &c : s.clips)
                 if (c.row == cfg.st[pending].row) { enter(pending); break; }
         }
-        if (!s.playing) { msg = "wartet auf Play"; return a; }
+        if (!s.playing) {
+            if (seen) stop("gestoppt (Force gestoppt)");   /* Stop on the Force ends the chain too */
+            else msg = "wartet auf Play";
+            return a;
+        }
         const PosClip *ref = nullptr;
         for (auto &c : s.clips)
             if (c.row == row() && (!ref || c.len > ref->len)) ref = &c;

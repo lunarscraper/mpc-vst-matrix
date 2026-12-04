@@ -590,6 +590,18 @@ int main(int argc, char **argv) {
     CHECK(has(http_get("/info"), "matrix"), "phone view on again");
     CHECK(has(display(e, "Phone Address"), ":"), "address '%s'", display(e, "Phone Address").c_str());
 
+    /* ---- clear all 16 patterns (kit stays) ---- */
+    {
+        http_get("/step?p=0&t=0&s=0&v=100");
+        http_get("/step?p=5&t=3&s=7&v=90");
+        http_get("/track?t=2&name=KeepMe");
+        http_get("/pat?clearall=1");
+        const std::string st0 = http_get("/state?p=0"), st5 = http_get("/state?p=5");
+        const std::string pats = st0.substr(st0.find("\"pats\""), st0.find("\"len\"") - st0.find("\"pats\""));
+        CHECK(!has(pats, "\"u\":1") && has(st0, "KeepMe"), "clearall: no pattern used, kit kept: %s", pats.substr(0, 120).c_str());
+        CHECK(st5.find("\"vel\":[\"00000000") != std::string::npos, "clearall: pattern 6 empty");
+    }
+
     /* ---- scene chain (clipchain.h) over HTTP against the fake bridge ---- */
     {
         AEffect *c2 = open_plugin(lib);
@@ -654,6 +666,48 @@ int main(int argc, char **argv) {
         t_in(c2, 0xB0 | 13, 38, 127);
         usleep(150000);
         CHECK(has(http_get("/chain", port), "\"run\":false"), "chain: CC 38 stops");
+        /* KETTE tab (0.5.0): chain list + end, run segments, WEITER, ARR on the second press */
+        CHECK(has(display(c2, "Chain"), "1x1 2x2 | STOP"), "kette: list '%s'", display(c2, "Chain").c_str());
+        CHECK(display(c2, "Chain End") == "STOP" && display(c2, "Chain Run") == "STOP", "kette: end '%s' run '%s'",
+              display(c2, "Chain End").c_str(), display(c2, "Chain Run").c_str());
+        set_ui(c2, "Chain End", 0, 2, 2);
+        CHECK(display(c2, "Chain End") == "HOLD" && has(http_get("/chain", port), "\"end\":2"), "kette: end set from the Force");
+        set_ui(c2, "Chain End", 0, 2, 1);
+        {
+            const int ci = pidx(c2, "Chain End");
+            char cb[32] = "";
+            CHECK(c2->dispatcher(c2, 26, ci, 0, cb, 0) == 0, "kette: end mode is not automatable");
+        }
+        { std::lock_guard<std::mutex> lk(fb.mx); fb.log.clear(); }
+        set_ui(c2, "Chain Run", 0, 1, 1);
+        bool ran = false, bracket = false;
+        for (int i = 0; i < 100 && !ran; i++) {
+            usleep(10000);
+            ran = display(c2, "Chain Run") == "START";
+            bracket = bracket || has(display(c2, "Chain"), "[");
+        }
+        CHECK(ran, "kette: START segment starts the chain");
+        press(c2, "Chain Next");
+        usleep(100000);
+        bracket = bracket || has(display(c2, "Chain"), "[");
+        CHECK(bracket, "kette: running step in brackets '%s'", display(c2, "Chain").c_str());
+        set_ui(c2, "Chain Run", 0, 1, 0);
+        for (int i = 0; i < 100 && display(c2, "Chain Run") != "STOP"; i++) usleep(10000);
+        CHECK(display(c2, "Chain Run") == "STOP", "kette: STOP segment stops the chain");
+        { std::lock_guard<std::mutex> lk(fb.mx); fb.log.clear(); }
+        press(c2, "Chain ARR");
+        CHECK(has(display(c2, "Chain Status"), "nochmal"), "kette: ARR armed '%s'", display(c2, "Chain Status").c_str());
+        usleep(200000);
+        {
+            std::lock_guard<std::mutex> lk(fb.mx);
+            bool rep = false;
+            for (auto &x : fb.log) rep = rep || !x.compare(0, 7, "REPLACE");
+            CHECK(!rep, "kette: one ARR press writes nothing");
+        }
+        press(c2, "Chain ARR");
+        std::string cs;
+        for (int i = 0; i < 100 && !has(cs, "ARR: 2"); i++) { usleep(20000); cs = display(c2, "Chain Status"); }
+        CHECK(has(cs, "ARR: 2 Spuren"), "kette: second ARR press writes '%s'", cs.c_str());
         close_plugin(c2);
         fb.finish();
         unsetenv("MPC_EXT_SOCK");
