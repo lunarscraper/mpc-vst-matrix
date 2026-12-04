@@ -21,6 +21,10 @@
  *   PHONE    hub page on the first free port 8000..8009, grid at /app (PHONE VIEW, default ON).
  *   PADS     with mpc-addin-surface 0.5+ in MPC's process: 8 tracks x 8 steps on the Force's 64 pads
  *            in matrix mode (matrix_pads.h); the first instance paints, the others wait.
+ *   CHAIN    (0.4.0) scene chain over the Force's Clip Matrix through mpc-clip-bridge 1.3.1+ (clipchain.h,
+ *            own worker thread): up to 16 steps {scene, passes}, live (LAUNCH, quantised by the Force) or
+ *            written into the Main rows (ARR). Edited on the iPad ("Kette"), saved with the project.
+ *            CC 38 start/stop, CC 39 next step (>= 64) on CONTROL CH; STATUS shows the chain while it runs.
  * Each instance has its own engine, ALSA client and web port. Diagnostics: /tmp/matrix_vst.log.
  * ========================================================================== */
 #include <algorithm>
@@ -48,6 +52,7 @@
 #include "matrix_core.h"
 #include "matrix_pads.h"   /* the Force's own pads through mpc-addin-surface (forcepads.h) */
 #include "matrix_web.h"
+#include "clipchain.h"   /* scene chain through mpc-clip-bridge (own worker thread) */
 #include "matrix_page.h"   /* page/index.html, embedded by gen_page.py */
 
 /* ---- VST2 ABI (hand-written; no Steinberg SDK) ---------------------------- */
@@ -92,7 +97,7 @@ enum { audioMasterAutomate = 0, audioMasterGetTime = 7, audioMasterUpdateDisplay
 enum { kVstTransportPlaying = 1 << 1, kVstPpqPosValid = 1 << 9, kVstTempoValid = 1 << 10 };
 enum { effFlagsCanReplacing = 1 << 4, effFlagsProgramChunks = 1 << 5 };
 
-#define BUILD_ID "matrix-0.3.0"
+#define BUILD_ID "matrix-0.4.0"
 static FILE *g_log;
 static std::mutex g_log_lock;
 #define LOG(...) do { std::lock_guard<std::mutex> lg_(g_log_lock); if (g_log) { std::fprintf(g_log, __VA_ARGS__); std::fflush(g_log); } } while (0)
@@ -183,6 +188,8 @@ struct Plugin {
     PadView pv;                          /* pad thread only */
     SeqHubReader hubr;                   /* the other sequencers (seqhub.h), read-only; opened in pads_open */
     bool hub_ok = false;
+    chain::Runner *chain = nullptr;      /* scene chain (clipchain.h): config + worker thread */
+    unsigned chain_rev = 0;              /* last chain revision the display showed (audio thread) */
     /* diagnostics */
     long blocks = 0, no_ti = 0, ctl_in = 0, ctl_used = 0;
     double t_last_log = 0, last_ppq = 0, last_tempo = 0;
@@ -558,7 +565,9 @@ static void handle_in(Plugin *w, int st, int d1, int d2) {
     else if (d1 == 35) { e.gate = 5 + (v * 90 + 63) / 127; e.touch(); }
     else if (d1 == 36 || d1 == 37) {
         if (v >= 64) e.select_play(((e.queued >= 0 ? e.queued : e.play) + (d1 == 36 ? 1 : NPAT - 1)) % NPAT);
-    } else return;
+    } else if (d1 == 38 && w->chain) { if (v >= 64) w->chain->toggle(); }
+    else if (d1 == 39 && w->chain) { if (v >= 64) w->chain->next(); }
+    else return;
     w->ctl_used++;
 }
 
@@ -577,6 +586,7 @@ static void web_apply(Plugin *w) {
         h.hit = [w](int t) { w->hits.fetch_or(1u << t); };
         h.changed = [w] { w->redisplay.store(true); };
         h.hub = w->hub_ok ? &w->hubr : nullptr;
+        h.chain = w->chain;
         w->web = new forcehub::Server();
         w->web->id = "matrix";
         w->web->name = "Matrix";
@@ -660,6 +670,7 @@ static void processReplacing(AEffect *ef, float **in, float **out, int32_t n) {
     }
     const double t1 = now_ms();
     if (w->redisplay.exchange(false)) any = true;
+    if (w->chain) { const unsigned cr = w->chain->rev(); if (cr != w->chain_rev) { w->chain_rev = cr; any = true; } }
     if (playing && t1 - w->t_display > 250.0) any = true;    /* STATUS follows the bar */
     if (any) { w->t_display = t1; w->master(&w->fx, audioMasterUpdateDisplay, 0, 0, 0, 0.0f); }
     w->blocks++;
@@ -773,7 +784,10 @@ static void display(Plugin *w, int idx, char *buf, size_t n) {
     const Engine &e = w->e;
     const int t = e.sel;
     switch (key) {
-    case STATUS: e.where(buf, n); return;
+    case STATUS:
+        if (w->chain && w->chain->running()) { std::snprintf(buf, n, "KETTE %s", w->chain->view().status.c_str()); return; }
+        e.where(buf, n);
+        return;
     case STEPS: e.steps_text(e.play, t, buf, n); return;
     case PATTERN: {
         const int p = e.queued >= 0 ? e.queued : e.play;
@@ -800,6 +814,11 @@ static intptr_t get_chunk(Plugin *w, void **ptr) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "prog=%d;", w->cur.load());
     t += buf;
+    if (w->chain) {   /* the scene chain belongs to the project, not to the presets */
+        const chain::Config cc = w->chain->config();
+        std::snprintf(buf, sizeof buf, "cend=%d;", cc.end);
+        t += "chain=" + cc.text() + ";" + buf;
+    }
     w->chunk.assign(t.begin(), t.end());
     w->chunk.push_back(0);
     *ptr = w->chunk.data();
@@ -817,6 +836,13 @@ static intptr_t set_chunk(Plugin *w, const void *data, intptr_t len) {
         const size_t a = t.find("prog=");
         if (a != std::string::npos) w->cur.store(clampi(std::atoi(t.c_str() + a + 5), 0, NSLOTS - 1));
     }
+    if (w->chain) {
+        chain::Config cc;
+        const size_t a = t.find(";chain="), b = t.find(";cend=");
+        if (a != std::string::npos) cc.parse(t.substr(a + 7, t.find(';', a + 7) - (a + 7)));
+        if (b != std::string::npos) cc.end = clampi(std::atoi(t.c_str() + b + 6), 0, 2);
+        w->chain->set_config(cc);
+    }
     web_apply(w);
     LOG("[matrix_vst] project restored (%zu bytes)\n", t.size());
     return 1;
@@ -829,6 +855,8 @@ static intptr_t dispatcher(AEffect *ef, int32_t op, int32_t idx, intptr_t v, voi
     case effClose: {
         pads_close(w);
         if (w->web) { w->web->stop(); delete w->web; w->web = nullptr; }
+        delete w->chain;   /* joins the worker (at most one bridge timeout) */
+        w->chain = nullptr;
         {
             std::lock_guard<std::mutex> lk(w->mx);
             w->e.all_off();
@@ -931,6 +959,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     w->e.rng ^= (uint32_t)time(nullptr) ^ (uint32_t)(uintptr_t)w;
     alsa_open(w);
     w->hub_ok = w->hubr.open();
+    w->chain = new chain::Runner();
     LOG("[matrix_vst] hub: %s\n", w->hub_ok ? "reading the other sequencers" : "no hub (shared memory failed)");
     web_apply(w);
     pads_open(w);

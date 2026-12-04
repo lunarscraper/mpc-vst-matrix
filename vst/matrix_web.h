@@ -15,6 +15,8 @@
  *   GET /glob?[swing][gate][tv][cc]
  *   GET /notes?map=0|1          note map 36..51 / GM
  *   GET /preset?load=N | save=N[&name=X]   (N 1-based)
+ *   GET /chain[?set=1x4.2x2&end=0|1|2][&go=start[&from=i]|stop|next|arr|info]
+ *                               scene chain (clipchain.h): config, live state, scene names and lengths
  * Every edit answers {"ok":true,"rev":R}. The engine is only touched with the plugin's mutex held.
  * ========================================================================== */
 #ifndef MATRIX_WEB_H
@@ -24,6 +26,7 @@
 #include "forcehub.h"
 #include "matrix_core.h"
 #include "seqhub.h"
+#include "clipchain.h"
 
 namespace mweb {
 
@@ -39,7 +42,27 @@ struct Hooks {
     std::function<void(int)> hit;                    /* audition track t */
     std::function<void()> changed;                   /* after an edit: tell the host / redraw */
     const SeqHubReader *hub = nullptr;               /* the other sequencers (seqhub.h), display only */
+    chain::Runner *chain = nullptr;                  /* scene chain (own lock, own thread) */
 };
+
+/* /chain: {"rev","run","busy","step","done","pending","tick","len","status","end","steps":[[row,rep],..],
+   "info":bool,"rows":[{"n","len","clips"} x 9 (index = row)]} */
+static inline std::string chain_json(chain::Runner *r) {
+    const chain::View v = r->view();
+    const chain::Config c = r->config();
+    char b[200];
+    std::snprintf(b, sizeof b, "{\"rev\":%u,\"run\":%s,\"busy\":%s,\"step\":%d,\"done\":%d,\"pending\":%d,\"tick\":%lld,\"len\":%lld,\"end\":%d,\"info\":%s,\"status\":",
+                  v.rev, v.run ? "true" : "false", v.busy ? "true" : "false", v.step, v.done, v.pending, v.tick, v.len, c.end,
+                  v.info ? "true" : "false");
+    std::string j = b + js(v.status) + ",\"steps\":[";
+    for (int i = 0; i < c.n; i++) { std::snprintf(b, sizeof b, "%s[%d,%d]", i ? "," : "", c.st[i].row, c.st[i].rep); j += b; }
+    j += "],\"rows\":[";
+    for (int i = 0; i <= chain::MAXROW; i++) {
+        std::snprintf(b, sizeof b, "%s{\"len\":%lld,\"clips\":%d,\"n\":", i ? "," : "", v.rows[i].len, v.rows[i].clips);
+        j += b + js(v.rows[i].name) + "}";
+    }
+    return j + "]}";
+}
 
 
 static inline void hex2(std::string &o, int v) {
@@ -247,6 +270,28 @@ static inline int route(const Hooks &h, int c, const forcehub::Request &r) {
             e.touch();
         }
         return done(true);
+    }
+    if (r.route == "/chain") {
+        if (!h.chain) { bad(c, "no chain"); return DONE; }
+        if (r.has("set")) {
+            chain::Config cc;
+            cc.parse(r.arg("set"));
+            cc.end = r.has("end") ? mtx::clampi(r.num("end"), 0, 2) : h.chain->config().end;
+            h.chain->set_config(cc);
+            if (h.changed) h.changed();
+        } else if (r.has("end")) {
+            chain::Config cc = h.chain->config();
+            cc.end = mtx::clampi(r.num("end"), 0, 2);
+            h.chain->set_config(cc);
+        }
+        const std::string go = r.arg("go");
+        if (go == "start") h.chain->start(r.num("from", 0));
+        else if (go == "stop") h.chain->stop();
+        else if (go == "next") h.chain->next();
+        else if (go == "arr") h.chain->arrange();
+        else if (go == "info") h.chain->refresh();
+        ok_json(c, chain_json(h.chain));
+        return DONE;
     }
     if (r.route == "/hub") {
         ok_json(c, hub_json(h.hub));

@@ -24,7 +24,10 @@
 #include "forcepads.h"
 #include "seqhub.h"
 #include <atomic>
+#include <mutex>
 #include <thread>
+#include <sys/un.h>
+#include <chrono>
 
 /* stand-in for mpc-addin-surface: the plugin finds it with dlsym(RTLD_DEFAULT) */
 static forcepads g_fp = {FORCEPADS_MAGIC, FORCEPADS_VERSION, (uint32_t)sizeof(forcepads), 1, 0, 0, 0, {}, {}, 0, 0, {}};
@@ -160,6 +163,94 @@ static std::string display(AEffect *e, const char *name) {
 }
 static void set_ui(AEffect *e, const char *name, float lo, float hi, float v) { e->setParameter(e, pidx(e, name), (v - lo) / (hi - lo)); }
 static void press(AEffect *e, const char *name) { const int i = pidx(e, name); e->setParameter(e, i, 1.0f); e->setParameter(e, i, 0.0f); }
+
+
+/* ---- a fake mpc-clip-bridge for the scene chain: 3 tracks (drum, plugin, audio), rows 1 (2 bars) and 2 (1 bar),
+   a song clock that runs 8 bars a second, LAUNCH quantised to the next bar, POS/LIST/SCENES/TRACKS/READ/REPLACE ---- */
+struct FakeBridge {
+    std::string path;
+    int fd = -1;
+    std::thread th;
+    std::atomic<bool> stop{false};
+    std::mutex mx;
+    std::vector<std::string> log;                         /* LAUNCH / STOP_ALL / REPLACE / WRITE_BATCH headers */
+    std::map<int, int> replaced;                          /* col -> notes written to Main */
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    long long start = 0;
+    int row = 0, queued = -1;
+    long long tick() {   /* 8 bars a second */
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() * 3840 * 8 / 1000;
+    }
+    long long rowlen(int r) { return r == 1 ? 7680 : r == 2 ? 3840 : 0; }
+    void update() {
+        const long long t = tick();
+        if (queued >= 0) {
+            const long long b = (t / 3840) * 3840;
+            if (b > qat) { if (queued == 0) row = 0; else { row = queued; start = b; } queued = -1; }
+        }
+    }
+    long long qat = 0;
+    void begin(const char *p) {
+        path = p; unlink(p);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        sockaddr_un a; std::memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; std::snprintf(a.sun_path, sizeof a.sun_path, "%s", p);
+        bind(fd, (sockaddr *)&a, sizeof a); listen(fd, 4);
+        th = std::thread([this] { serve(); });
+    }
+    static bool rd(int c, std::string &buf, std::string *line) {
+        for (;;) {
+            const size_t nl = buf.find('\n');
+            if (nl != std::string::npos) { *line = buf.substr(0, nl); buf.erase(0, nl + 1); return true; }
+            char t[4096]; const ssize_t n = recv(c, t, sizeof t, 0);
+            if (n <= 0) return false;
+            buf.append(t, (size_t)n);
+        }
+    }
+    void serve() {
+        while (!stop) {
+            const int c = accept(fd, nullptr, nullptr);
+            if (c < 0) return;
+            std::string buf, l;
+            while (rd(c, buf, &l)) {
+                std::string o;
+                std::lock_guard<std::mutex> lk(mx);
+                update();
+                if (l == "HELLO") o = "OK proto=2 fw=3.10.1.12 caps=native_clips_rw,tracks,epoch,set_len,pos,meta,launch,transport epoch=9 rev=1 ready=1 cols=3 rows=9 sel_col=0 sel_row=1 seq_mode=0\n";
+                else if (l == "TRACKS") o = "TRACK col=0 type=drum name=\"Kit\" plugin=\"\"\nTRACK col=1 type=plugin name=\"Bass\" plugin=\"X\"\nTRACK col=2 type=audio name=\"Vox\" plugin=\"\"\nEND count=3\n";
+                else if (l == "SCENES") o = "SCENE row=0 name=\"0\" color=000000\nSCENE row=1 name=\"Intro\" color=000000\nSCENE row=2 name=\"Drop\" color=000000\nEND count=3\n";
+                else if (l == "LIST") o = "CLIP col=0 row=0 state=2 notes=0 len=491520 sel=0 loop_len=0\nCLIP col=0 row=1 state=2 notes=2 len=3840 sel=0\nCLIP col=0 row=2 state=2 notes=1 len=3840 sel=0\n"
+                                          "CLIP col=1 row=1 state=2 notes=1 len=7680 sel=0\nCLIP col=2 row=1 state=2 notes=0 len=7680 sel=0\nEND count=5\n";
+                else if (l == "POS") {
+                    char b[300];
+                    std::snprintf(b, sizeof b, "TRANSPORT playing=1 rec=0 bpm=120.00 ts_num=4 ts_den=4 seq_tick=%lld seq_len=491520 ts_us=0 epoch=9\n", tick());
+                    o = b;
+                    if (row > 0) {
+                        std::snprintf(b, sizeof b, "CLIP col=0 row=%d state=4 tick=%lld len=3840\nCLIP col=1 row=%d state=4 tick=%lld len=%lld\n", row,
+                                      (tick() - start) % 3840, row, (tick() - start) % rowlen(row), rowlen(row));
+                        o += b;
+                    }
+                    o += "END count=2\n";
+                } else if (!l.compare(0, 7, "LAUNCH ")) { log.push_back(l); queued = std::atoi(l.c_str() + 7); qat = tick(); o = "OK row=" + std::to_string(queued) + "\n"; }
+                else if (!l.compare(0, 8, "STOP_ALL")) { log.push_back(l); queued = 0; qat = tick(); o = "OK\n"; }
+                else if (l == "READ 0 1") o = "NOTE tick=0 note=36 vel=127 len=240 prob=100\nNOTE tick=1920 note=38 vel=100 len=240 prob=100\nEND count=2\n";
+                else if (l == "READ 0 2") o = "NOTE tick=0 note=49 vel=110 len=240 prob=100\nEND count=1\n";
+                else if (l == "READ 1 1") o = "NOTE tick=0 note=40 vel=90 len=3840 prob=100\nEND count=1\n";
+                else if (!l.compare(0, 8, "REPLACE ") || !l.compare(0, 12, "WRITE_BATCH ")) {
+                    int col = 0, n = 0;
+                    if (l[0] == 'R') std::sscanf(l.c_str(), "REPLACE %d %*d %*d %*d %*d %d", &col, &n);
+                    else std::sscanf(l.c_str(), "WRITE_BATCH %d %*d %d", &col, &n);
+                    log.push_back(l);
+                    std::string nl;
+                    for (int i = 0; i < n && rd(c, buf, &nl); i++) replaced[col]++;
+                    o = l[0] == 'R' ? "OK removed=0 added=" + std::to_string(n) + "\n" : "OK written=" + std::to_string(n) + "\n";
+                } else o = "ERR unknown command\n";
+                send(c, o.data(), o.size(), MSG_NOSIGNAL);
+            }
+            close(c);
+        }
+    }
+    void finish() { stop = true; shutdown(fd, SHUT_RDWR); close(fd); if (th.joinable()) th.join(); unlink(path.c_str()); }
+};
 
 static AEffect *open_plugin(void *lib) {
     typedef AEffect *(*entry_t)(audioMasterCallback);
@@ -498,6 +589,75 @@ int main(int argc, char **argv) {
     set_ui(e, "Web View", 0, 1, 1);
     CHECK(has(http_get("/info"), "matrix"), "phone view on again");
     CHECK(has(display(e, "Phone Address"), ":"), "address '%s'", display(e, "Phone Address").c_str());
+
+    /* ---- scene chain (clipchain.h) over HTTP against the fake bridge ---- */
+    {
+        AEffect *c2 = open_plugin(lib);
+        const int port = t_port(c2);
+        std::string j = http_get("/chain?go=start", port);
+        bool waited = false;
+        for (int i = 0; i < 50 && !has(j, "nicht installiert"); i++) { usleep(20000); j = http_get("/chain", port); waited = true; }
+        CHECK(waited && has(j, "\"steps\":[]") && has(j, "nicht installiert"), "chain: no bridge: %s", j.c_str());
+        FakeBridge fb;
+        char sp[64];
+        std::snprintf(sp, sizeof sp, "/tmp/matrix_fake_bridge_%d.sock", (int)getpid());
+        setenv("MPC_EXT_SOCK", sp, 1);
+        fb.begin(sp);
+        j = http_get("/chain?set=1x1.2x2&end=1&go=info", port);
+        CHECK(has(j, "\"steps\":[[1,1],[2,2]]") && has(j, "\"end\":1"), "chain: config set: %s", j.c_str());
+        usleep(300000);
+        j = http_get("/chain", port);
+        CHECK(has(j, "\"n\":\"Intro\"") && has(j, "\"len\":7680,\"clips\":3"), "chain: scene info: %s", j.c_str());
+        /* chunk round trip */
+        void *ck = nullptr;
+        const intptr_t n = c2->dispatcher(c2, 23, 0, 0, &ck, 0);
+        CHECK(n > 0 && has((char *)ck, "chain=1x1.2x2;cend=1;"), "chain: saved with the project");
+        /* live: scene 1 one pass (2 bars), scene 2 two passes (1 bar each), then STOP_ALL; 8 bars a second */
+        http_get("/chain?go=start", port);
+        bool shown = false;
+        for (int i = 0; i < 150; i++) {
+            usleep(20000);
+            if (i % 10 == 5) shown = shown || has(display(c2, "Status"), "KETTE Schritt");
+            std::lock_guard<std::mutex> lk(fb.mx);
+            if (fb.log.size() >= 3) break;
+        }
+        {
+            std::lock_guard<std::mutex> lk(fb.mx);
+            std::string got;
+            for (auto &x : fb.log) got += x + " | ";
+            CHECK(fb.log.size() == 3 && !fb.log[0].compare(0, 9, "LAUNCH 1 ") && !fb.log[1].compare(0, 9, "LAUNCH 2 ") && !fb.log[2].compare(0, 8, "STOP_ALL"),
+                  "chain: launch order %s", got.c_str());
+            CHECK(fb.log.size() < 1 || has(fb.log[0], "if_epoch=9"), "chain: launch carries the epoch");
+            fb.log.clear();
+        }
+        CHECK(shown, "chain: STATUS shows the running chain");
+        usleep(200000);
+        j = http_get("/chain", port);
+        CHECK(has(j, "\"run\":false") && has(j, "Ende"), "chain: ended: %s", j.c_str());
+        /* ARR: drum track (clip 1 bar in both rows) + plugin track (2-bar clip only in row 1); audio untouched */
+        j = http_get("/chain?go=arr", port);
+        for (int i = 0; i < 100 && !has(j, "ARR: 2"); i++) { usleep(20000); j = http_get("/chain", port); }
+        CHECK(has(j, "ARR: 2 Spuren"), "chain: arr status %s", j.c_str());
+        {
+            std::lock_guard<std::mutex> lk(fb.mx);
+            /* length 2 bars + 2 x 1 bar = 4 bars = 15360; drum: row 1 clip (2 notes) twice + row 2 (1 note) twice = 6; bass: 1 */
+            CHECK(fb.replaced[0] == 6 && fb.replaced[1] == 1 && !fb.replaced.count(2), "chain: arr notes drum %d bass %d", fb.replaced[0], fb.replaced[1]);
+            bool hdr = false;
+            for (auto &x : fb.log) hdr = hdr || !x.compare(0, 30, "REPLACE 0 0 -1 0 15360 6 if_ep");
+            CHECK(hdr, "chain: arr replaces Main over the chain length");
+        }
+        /* CC 38 (Control Ch 14) starts, CC 39 skips */
+        t_in(c2, 0xB0 | 13, 38, 127);
+        usleep(150000);
+        j = http_get("/chain", port);
+        CHECK(has(j, "\"run\":true"), "chain: CC 38 starts: %s", j.c_str());
+        t_in(c2, 0xB0 | 13, 38, 127);
+        usleep(150000);
+        CHECK(has(http_get("/chain", port), "\"run\":false"), "chain: CC 38 stops");
+        close_plugin(c2);
+        fb.finish();
+        unsetenv("MPC_EXT_SOCK");
+    }
 
     /* ---- random stress over HTTP and parameters while playing ---- */
     srand(7);

@@ -11,4 +11,6 @@ docker run --rm -v "$PWD":/b -w /b gcc:12 bash -euc '
       -o build/x86/matrix-x86.so matrix_vst.cpp -lpthread
   g++ -O0 -g $SAN -std=c++17 -rdynamic -I. -o build/x86/host_test host_test.cpp -ldl -lpthread
   FORCEHUB_PORT=18090 ASAN_OPTIONS=detect_leaks=0 ./build/x86/host_test ./build/x86/matrix-x86.so
+  g++ -O0 -g $SAN -std=c++17 -Wall -Wextra -I. -o build/x86/chain_test chain_test.cpp -lpthread
+  ASAN_OPTIONS=detect_leaks=0 ./build/x86/chain_test
 '

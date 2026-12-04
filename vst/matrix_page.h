@@ -94,12 +94,35 @@ body.hubview #board, body.hubview #pats, body.hubview #ctl, body.hubview .foot {
 .steps i { display: block; height: 18px; border-radius: 3px; background: var(--off); font: 600 8px var(--mono); color: #0008; text-align: center; line-height: 18px; font-style: normal; overflow: hidden; }
 .steps i.head { outline: 2px solid var(--fg); outline-offset: -2px; }
 .hubempty { color: var(--muted); font-size: 14px; padding: 20px 4px; }
+/* Kette: the scene chain (clipchain.h) - big touch targets */
+.chain { display: none; gap: 12px; padding-top: 4px; }
+body.chainview .chain { display: grid; }
+body.chainview #board, body.chainview #pats, body.chainview #ctl, body.chainview .foot { display: none; }
+.chain button { font-size: 17px; padding: 12px 16px; border-radius: 10px; min-height: 52px; }
+.chain .live { display: grid; gap: 10px; }
+.chain .st { font: 600 17px var(--mono); color: var(--on); min-height: 24px; }
+.chain .st.idle { color: var(--muted); }
+.chain .bar { height: 10px; border-radius: 5px; background: var(--off); overflow: hidden; }
+.chain .bar i { display: block; height: 100%; width: 0; background: var(--on); }
+.steprow { display: grid; grid-template-columns: 64px 1fr 1fr auto; gap: 10px; align-items: center; background: var(--panel);
+  border: 1px solid var(--line); border-radius: 12px; padding: 8px; }
+.steprow.cur { border-color: var(--on); box-shadow: 0 0 0 2px var(--on) inset; }
+.steprow.next { border-color: var(--warn); }
+.steprow .no { font: 700 22px var(--mono); text-align: center; min-height: 52px; }
+.steprow .val { display: flex; align-items: center; gap: 8px; }
+.steprow .val b { flex: 1; text-align: center; font: 700 22px var(--sans); }
+.steprow .val small { display: block; font: 500 12px var(--sans); color: var(--muted); }
+.steprow .val button { width: 56px; font-size: 24px; padding: 0; }
+.steprow .ops { display: flex; gap: 6px; }
+.steprow .ops button { width: 52px; padding: 0; }
+.steprow .pass { font: 600 13px var(--mono); color: var(--on); }
+@media (max-width: 700px) { .steprow { grid-template-columns: 52px 1fr 1fr; } .steprow .ops { grid-column: 1 / -1; justify-content: flex-end; } }
 </style>
 </head>
 <body>
 <header>
   <div class="row"><a class="home" href="/" aria-label="Alle Plugins">&#8962;</a><span class="title">Matrix</span>
-    <span class="seg" id="views"><button data-v="0" aria-pressed="true">Matrix</button><button data-v="1">Zentrale</button></span>
+    <span class="seg" id="views"><button data-v="0" aria-pressed="true">Matrix</button><button data-v="1">Zentrale</button><button data-v="2">Kette</button></span>
     <span class="where stop" id="where">–</span></div>
   <div class="pats" id="pats"></div>
   <div class="row" id="ctl">
@@ -111,6 +134,20 @@ body.hubview #board, body.hubview #pats, body.hubview #ctl, body.hubview .foot {
 </header>
 <div class="board" id="board"><div class="heads" id="heads"></div><div class="cells" id="cells"></div></div>
 <div class="hub" id="hub"></div>
+<div class="chain" id="chain">
+  <div class="card live">
+    <div class="st idle" id="c_st">–</div>
+    <div class="bar"><i id="c_bar"></i></div>
+    <div class="row"><button id="c_start">▶ Start</button><button id="c_stop">■ Stop</button><button id="c_next">⏭ Nächster Schritt</button>
+      <span class="spacer"></span><button id="c_info" title="Szenennamen und Längen neu lesen">↻ Szenen</button></div>
+  </div>
+  <div id="c_steps" style="display:grid;gap:8px"></div>
+  <div class="row"><button id="c_add">+ Schritt</button><span class="spacer"></span>
+    <span class="lbl">Nach dem letzten Schritt</span><span class="seg" id="c_end"><button data-e="0">Von vorn</button><button data-e="1">Stopp</button><button data-e="2">Halten</button></span></div>
+  <div class="card"><div class="row"><span class="lbl">Arrangement</span><span class="spacer"></span><span id="c_total" class="lbl"></span></div>
+    <div style="font-size:14px;color:var(--muted)">Schreibt die Kette als Noten in die Main-Spuren aller Notenspuren (ersetzt dort die Noten über die Länge der Kette, ein Undo pro Spur). Audiospuren bleiben unberührt.</div>
+    <div class="row"><button id="c_arr">Ins Arrangement schreiben</button></div></div>
+</div>
 <div class="err" id="err"></div>
 <div class="foot">
   <div class="card">
@@ -479,13 +516,104 @@ async function pollHub() {
   if (j) drawHub(j);
   hubTimer = setTimeout(pollHub, j ? 150 : 1000);
 }
+
+/* ---- Kette: the scene chain (clipchain.h) ---- */
+let chainOn = false, chainTimer = 0, C = null, cfg = [], cend = 0, cfgDirty = 0;
+function rowName(r) {
+  const x = C && C.rows[r];
+  const bars = x && x.len ? Math.round(x.len / 3840 * 10) / 10 : 0;
+  return {name: "Szene " + r + (x && x.n && x.n !== String(r) ? " · " + x.n : ""), sub: x ? (x.clips ? x.clips + " Clips · " + bars + " Takte" : "leer") : ""};
+}
+function chainSend(extra) {
+  const set = cfg.map(s => s[0] + "x" + s[1]).join(".");
+  return fetch("/chain?set=" + encodeURIComponent(set) + "&end=" + cend + (extra || ""), {cache: "no-store"})
+    .then(r => r.ok ? r.json() : null).then(j => { if (j) { C = j; drawChainLive(); } }).catch(() => {});
+}
+function chainEdit() { drawChain(); clearTimeout(cfgDirty); cfgDirty = setTimeout(() => { cfgDirty = 0; chainSend(); }, 250); }
+function drawChain() {
+  const box = $("c_steps");
+  let h = "";
+  cfg.forEach((s, i) => {
+    const rn = rowName(s[0]);
+    h += '<div class="steprow" data-i="' + i + '"><button class="no" data-a="from" title="ab hier starten">' + (i + 1) + '</button>' +
+      '<div class="val"><button data-a="r-">−</button><b>' + rn.name + '<small>' + rn.sub + '</small></b><button data-a="r+">+</button></div>' +
+      '<div class="val"><button data-a="n-">−</button><b>' + s[1] + '×<small class="pass" data-p="' + i + '"></small></b><button data-a="n+">+</button></div>' +
+      '<div class="ops"><button data-a="up">▲</button><button data-a="dn">▼</button><button data-a="del">✕</button></div></div>';
+  });
+  box.innerHTML = h || '<div class="hubempty">Noch keine Schritte. „+ Schritt“ legt den ersten an.</div>';
+  [...$("c_end").children].forEach(b => b.setAttribute("aria-pressed", +b.dataset.e === cend ? "true" : "false"));
+  let tot = 0;
+  for (const s of cfg) { const x = C && C.rows[s[0]]; tot += Math.max(3840, x ? x.len : 0) * s[1]; }
+  $("c_total").textContent = cfg.length ? "Länge " + Math.round(tot / 3840) + " Takte" : "";
+  drawChainLive();
+}
+function drawChainLive() {
+  if (!C) return;
+  const st = $("c_st");
+  st.textContent = C.status || "–";
+  st.classList.toggle("idle", !C.run);
+  $("c_bar").style.width = C.run && C.len ? Math.min(100, 100 * C.tick / C.len) + "%" : "0";
+  document.querySelectorAll(".steprow").forEach(el => {
+    const i = +el.dataset.i;
+    el.classList.toggle("cur", C.run && i === C.step);
+    el.classList.toggle("next", C.run && i === C.pending && i !== C.step);
+  });
+  document.querySelectorAll(".pass").forEach(el => {
+    const i = +el.dataset.p;
+    el.textContent = C.run && i === C.step && cfg[i] ? "Durchlauf " + Math.min(C.done + 1, cfg[i][1]) + "/" + cfg[i][1] : "";
+  });
+  $("c_arr").disabled = !!(C.run || C.busy);
+}
+async function pollChain(first) {
+  if (!chainOn) return;
+  let j = null;
+  try { const r = await fetch("/chain" + (first ? "?go=info" : ""), {cache: "no-store"}); if (r.ok) j = await r.json(); } catch (e) {}
+  if (j) {
+    const fresh = !C || first;
+    C = j;
+    if (fresh && !cfgDirty) { cfg = j.steps.map(s => [s[0], s[1]]); cend = j.end; }
+    if (fresh) drawChain(); else drawChainLive();
+    if (first) setTimeout(() => api("/chain").then(k => { if (k) { C = k; drawChain(); } }), 600);   /* scene names arrive a moment later */
+  }
+  chainTimer = setTimeout(() => pollChain(false), j ? 200 : 1000);
+}
+$("c_steps").addEventListener("click", ev => {
+  const b = ev.target.closest("button"), row = ev.target.closest(".steprow"); if (!b || !row) return;
+  const i = +row.dataset.i, s = cfg[i];
+  switch (b.dataset.a) {
+    case "r-": s[0] = Math.max(1, s[0] - 1); break;
+    case "r+": s[0] = Math.min(8, s[0] + 1); break;
+    case "n-": s[1] = Math.max(1, s[1] - 1); break;
+    case "n+": s[1] = Math.min(64, s[1] + 1); break;
+    case "up": if (i > 0) [cfg[i - 1], cfg[i]] = [cfg[i], cfg[i - 1]]; break;
+    case "dn": if (i + 1 < cfg.length) [cfg[i + 1], cfg[i]] = [cfg[i], cfg[i + 1]]; break;
+    case "del": cfg.splice(i, 1); break;
+    case "from": chainSend("&go=start&from=" + i); return;
+  }
+  chainEdit();
+});
+$("c_add").onclick = () => { if (cfg.length >= 16) return; const l = cfg[cfg.length - 1]; cfg.push([l ? Math.min(8, l[0] + 1) : 1, l ? l[1] : 4]); chainEdit(); };
+$("c_end").addEventListener("click", ev => { const b = ev.target.closest("button"); if (!b) return; cend = +b.dataset.e; chainEdit(); });
+$("c_start").onclick = () => chainSend("&go=start&from=0");
+$("c_stop").onclick = () => chainSend("&go=stop");
+$("c_next").onclick = () => chainSend("&go=next");
+$("c_info").onclick = () => chainSend("&go=info").then(() => setTimeout(() => api("/chain").then(k => { if (k) { C = k; drawChain(); } }), 600));
+$("c_arr").onclick = () => {
+  if (!cfg.length) return;
+  if (!confirm("Kette ins Arrangement schreiben?\nDie Main-Spuren aller Notenspuren werden über die Länge der Kette ersetzt (Undo auf der Force: einmal pro Spur).")) return;
+  chainSend("&go=arr");
+};
 $("views").addEventListener("click", ev => {
   const b = ev.target.closest("button"); if (!b) return;
   hubOn = b.dataset.v === "1";
+  chainOn = b.dataset.v === "2";
   [...$("views").children].forEach(x => x.setAttribute("aria-pressed", x === b ? "true" : "false"));
   document.body.classList.toggle("hubview", hubOn);
+  document.body.classList.toggle("chainview", chainOn);
   clearTimeout(hubTimer);
+  clearTimeout(chainTimer);
   if (hubOn) pollHub();
+  if (chainOn) { C = null; pollChain(true); }
 });
 sizeCells();
 poll();

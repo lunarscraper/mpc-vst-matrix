@@ -5,7 +5,7 @@ ist das BLM 16×16 des MIDIbox SEQ. Der Sequencer läuft im Plugin auf der Uhr d
 zum Bearbeiten öffnest du auf dem iPad oder Handy im WLAN. Die Noten gehen über einen eigenen MIDI-Port
 an eine Drum-Spur.
 
-**Status:** Version 0.2.0 (neu: Bedienung auf den Pads der Force über mpc-addin-surface), offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
+**Status:** Version 0.4.0 (neu: Kette – Szenen der Force-Clip-Matrix nacheinander, live oder als Arrangement), 0.2.0 (neu: Bedienung auf den Pads der Force über mpc-addin-surface), offline getestet (x86, ASan/UBSan, Uhr bis auf den Puls geprüft). Auf der
 Force noch nicht getestet.
 
 ## Was es kann
@@ -111,6 +111,37 @@ Matrix zeigt sie an – **nur anzeigen**, Matrix greift nicht in die anderen Seq
 - **iPad:** oben neben dem Titel „Matrix | Zentrale“. Die Zentrale zeigt alle meldenden Sequencer
   untereinander, jede Spur als Zeile mit Lauflicht.
 
+## Kette: Szenen nacheinander (ab 0.4.0)
+
+Matrix steuert die **Clip-Matrix der Force**: Szenen (Zeilen 1–8, alle Spuren gemeinsam) laufen in einer
+festen Folge, jede so oft wie eingestellt. Voraussetzung ist **mpc-clip-bridge 1.3.1** mit Force-Profil
+(Repo `lunarscraper/mpc-clip-bridge`). Ohne Bridge zeigt die Seite „Clip Bridge nicht installiert“, sonst
+ändert sich nichts.
+
+Bearbeitet wird auf dem iPad: oben **Kette** (neben „Matrix | Zentrale“).
+
+- **Schritte:** bis zu 16, jeder mit **Szene** (− / +, mit Name und Länge der Szene) und **Durchläufen**
+  (1–64). ▲ ▼ verschieben, ✕ löscht, „+ Schritt“ hängt einen an. Die Nummer links startet die Kette ab
+  diesem Schritt.
+- **Ein Durchlauf** = einmal der längste Clip der Szene.
+- **Nach dem letzten Schritt:** Von vorn, Stopp (alle Clips stoppen, die Spuren kehren zu Main zurück)
+  oder Halten (die letzte Szene läuft weiter, die Kette endet).
+- **Live:** ▶ Start, ■ Stop, ⏭ Nächster Schritt. Matrix zählt die Durchläufe und startet die nächste Szene
+  im letzten Takt des letzten Durchlaufs; die Launch-Quantisierung der Force (**1 Bar**) setzt den Wechsel
+  genau auf das Ende. Der laufende Schritt ist grün umrandet, der nächste orange, darunter „Durchlauf 2/4“.
+  STATUS auf der Force zeigt die Kette, solange sie läuft. Startet man von Hand eine andere Szene, hält
+  die Kette an.
+- **Ins Arrangement schreiben (ARR):** dieselbe Kette als Noten in die **Main-Spuren** aller Notenspuren
+  (Drum, Plugin, MIDI, Keygroup), ohne Aufnahme. Jeder Clip wiederholt sich mit seiner eigenen Länge über
+  die Länge des Schritts. Die Noten der Main-Spur werden über die Länge der Kette ersetzt; Undo auf der
+  Force einmal pro Spur. Audiospuren und Spuren ohne Clip in den Szenen der Kette bleiben unberührt.
+  Ist die Sequenz kürzer als die Kette, schreibt ARR nichts und meldet die nötige Taktzahl.
+- Die Kette wird **mit dem Projekt** gespeichert (nicht in den Presets).
+- **MIDI auf Control Ch:** CC 38 Kette Start/Stop, CC 39 nächster Schritt (Wert ≥ 64).
+
+Technik: `vst/clipchain.h` (Kette, Zähler, ARR, eigener Thread), `vst/bridgeconn.h` (Verbindung zur
+Bridge), Test `vst/chain_test.cpp` (simulierte Force mit 1-Takt-Quantisierung).
+
 ## Auf der Force (Skin)
 
 | Tab | Regler |
@@ -134,6 +165,7 @@ zwar nur auf dem **Control Ch**:
 | CC 33 | Pattern (Wert 0–15) |
 | CC 34 / 35 | Swing / Gate |
 | CC 36 / 37 | nächstes / vorheriges Pattern (Wert ≥ 64) |
+| CC 38 / 39 | Kette Start/Stop / nächster Schritt (Wert ≥ 64) |
 | Program Change 0–15 | Pattern 1–16 |
 
 Mit **CC Map** kannst du die Launch Control dafür einrichten: Pads als TOGGLE auf CC 1–8 (Mute), Ziel
@@ -164,7 +196,6 @@ Build: Actions → „VST release (draft)" → Run workflow (Werkzeuge: open-mpc
 
 - Live-Aufnahme von den Pads der Force in das Gitter
 - Flam, Nudge (Micro-Timing) und Länge pro Step
-- Pattern-Ketten (Song-Modus)
 - Mute- und Solo-LEDs auf der Launch Control
 
 ## Hinweis
